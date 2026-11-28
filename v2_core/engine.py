@@ -135,6 +135,7 @@ class V2GpuEngine:
         self.env_th_a.bind_to_image(5, read=True, write=False)
         self.env_th_b.bind_to_image(6, read=False, write=True)
         self.gas_flow.bind_to_image(7, read=True, write=True)
+        self.force_ssbo.bind_to_storage_buffer(1)
         self.prog_gas_env["u_grid_size"].value = (self.width, self.height)
         self.prog_gas_env.run(_div_ceil(self.env_w, 16), _div_ceil(self.env_h, 16), 1)
         self.gas_c0_a, self.gas_c0_b = self.gas_c0_b, self.gas_c0_a
@@ -145,7 +146,7 @@ class V2GpuEngine:
         # 2) 1/2x 4-Channel Typed Optics BEFORE reactions (3 multi-level passes)
         self.cells_a.bind_to_image(0, read=True, write=False)
         self.prog_optics["u_grid_size"].value = (self.width, self.height)
-        for stride in (1, 2, 4):
+        for stride in (1, 2, 4, 8):
             self.light_a.bind_to_image(1, read=True, write=False)
             self.light_b.bind_to_image(2, read=False, write=True)
             self.prog_optics["u_step"].value = stride
@@ -172,6 +173,8 @@ class V2GpuEngine:
         self.env_th_a.bind_to_image(2, read=True, write=False)
         self.light_a.bind_to_image(3, read=True, write=False)
         self.sup_a.bind_to_image(4, read=True, write=False)
+        self.gas_c0_a.bind_to_image(5, read=True, write=False)
+        self.gas_c1_a.bind_to_image(6, read=True, write=False)
         self.rule_ssbo.bind_to_storage_buffer(1)
         self.force_ssbo.bind_to_storage_buffer(2)
         self.prog_reactions["u_grid_size"].value = (self.width, self.height)
@@ -204,6 +207,7 @@ class V2GpuEngine:
         self.force_ssbo.bind_to_storage_buffer(1)
         self.particles_a.bind_to_storage_buffer(2)
         self.liq_coarse.bind_to_image(2, read=True, write=False)
+        self.gas_flow.bind_to_image(3, read=True, write=False)
         self.prog_motion["u_grid_size"].value = (self.width, self.height)
         self.prog_motion["u_frame_id"].value = self.frame_id
         for pass_id, shift in ((0, (0, 0)), (1, (16, 16))):

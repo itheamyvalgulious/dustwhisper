@@ -77,19 +77,26 @@ void main() {
     if (hit || p.ttl == 0u) {
         p.vel *= -mat.phys0.z * 0.5;
         if (dot(p.vel, p.vel) < 4.0 || p.ttl == 0u) {
-            uint lock_idx = uint(last_empty.y * u_grid_size.x + last_empty.x);
-            if (atomicCompSwap(deposit_lock[lock_idx], 0u, 1u) == 0u) {
-                uvec2 existing = imageLoad(u_cells, last_empty).xy;
-                if (cell_mat_id(existing) == 0u) {
+            const ivec2 SPIRAL[9] = ivec2[9](
+                ivec2(0,0), ivec2(0,-1), ivec2(-1,0), ivec2(1,0),
+                ivec2(-1,-1), ivec2(1,-1), ivec2(0,1), ivec2(-1,1), ivec2(1,1)
+            );
+            for (int k = 0; k < 9; ++k) {
+                ivec2 cand = clamp(last_empty + SPIRAL[k], ivec2(0), u_grid_size - ivec2(1));
+                uvec2 existing = imageLoad(u_cells, cand).xy;
+                if (cell_mat_id(existing) != 0u) continue;
+                uint lock_idx = uint(cand.y * u_grid_size.x + cand.x);
+                if (atomicCompSwap(deposit_lock[lock_idx], 0u, 1u) == 0u) {
                     uvec2 payload = p.cell_payload;
                     payload.x |= (FLAG_JUST_DEPOSITED << 28u);
                     if (cell_phase(payload) == PHASE_POWDER) {
                         payload.y = (payload.y & ~0xFFFu) | pack_powder_vel(0u, 0, 0);
                     }
-                    imageStore(u_cells, last_empty, uvec4(payload, 0u, 0u));
-                    return; // Re-deposited cleanly
+                    imageStore(u_cells, cand, uvec4(payload, 0u, 0u));
+                    return; // Re-deposited cleanly without contention loss
                 }
             }
+            if (p.ttl == 0u) p.ttl = 4u; // retry next frame instead of vanishing!
         }
     }
 

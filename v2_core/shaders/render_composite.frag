@@ -43,7 +43,7 @@ void main() {
                    + vec3(0.92, 0.25, 0.88) * ld.b
                    + vec3(0.28, 0.85, 1.00) * ld.a;
     vec3 light_tm = light_raw / (vec3(1.0) + light_raw * 0.85);
-    col = col * (0.50 + 0.70 * light_tm) + light_tm * 0.08;
+    col = col * (0.45 + 0.85 * light_tm) + light_tm * 0.16;
 
     // Composite translucent gases
     vec4 g0 = texture(u_gas_c0, v_uv);
