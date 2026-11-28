@@ -139,3 +139,12 @@ uint hash_u32(ivec2 p, uint frame_id, uint step_id) {
     h ^= h >> 15u;
     return h;
 }
+
+const uint GROW_UP            = 0u;
+const uint GROW_DOWN          = 1u;
+const uint GROW_BRANCH_UP     = 2u;
+const uint GROW_DOWN_BRANCH   = 3u;
+const uint GROW_TOWARD_LIGHT  = 4u;
+const uint GROW_HANG_DOWN     = 5u;
+const uint GROW_CREEP_SURFACE = 6u;
+const uint GROW_RADIAL        = 7u;

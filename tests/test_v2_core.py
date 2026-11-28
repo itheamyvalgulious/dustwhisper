@@ -227,7 +227,7 @@ def test_bio_solid_plant_stays_anchored_on_soil_grows_and_falls_when_cut() -> No
     # Now cut the trunk at y=20 and y=21!
     sim.clear_cell(12, 20)
     sim.clear_cell(12, 21)
-    for _ in range(20):
+    for _ in range(25):
         sim.step(substeps=2, enable_particles=False)
 
     # Disconnected upper log/leaves should have detached into POWDER and fallen down

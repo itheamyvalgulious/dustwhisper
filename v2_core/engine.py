@@ -217,6 +217,9 @@ class V2GpuEngine:
             self.cells_a, self.cells_b = self.cells_b, self.cells_a
             self.ctx.memory_barrier()
 
+        # Clear transient force impulses after motion_lds consumes them
+        self.force_ssbo.write(struct.pack("<4I", 0, 0, 0, 0), offset=0)
+
         # 7) Ballistic ActiveParticles Step & Atomic Grid Re-Deposit (1 pass, zero CPU readback)
         self.deposit_lock.clear(chunk=b"\x00\x00\x00\x00")
         self.particles_b.write(struct.pack("<4I", 0, MAX_PARTICLES, 0, 0), offset=0)

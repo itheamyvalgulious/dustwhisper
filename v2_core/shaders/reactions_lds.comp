@@ -95,14 +95,16 @@ void apply_pair_laws(ivec2 wa, inout uvec2 a, ivec2 wb, inout uvec2 b) {
         return;
     }
 
-    // 3) Combustion & Explosive Detonation
-    if ((ta & TRAIT_BURNING) != 0u && (tb & TRAIT_FLAMMABLE) != 0u) {
-        float temp_b = decode_temp_c(cell_temp_q(b)) + 36.0;
+    // 3) Combustion & Explosive Detonation (fast thermal shock for EXPLOSIVE)
+    if (((ta & TRAIT_BURNING) != 0u || decode_temp_c(cell_temp_q(a)) >= 240.0) && (tb & TRAIT_FLAMMABLE) != 0u) {
+        float heat_step = ((tb & TRAIT_EXPLOSIVE) != 0u) ? 140.0 : 36.0;
+        float temp_b = decode_temp_c(cell_temp_q(b)) + heat_step;
         uint ib = cell_integrity(b);
         ib = (ib > 28u) ? (ib - 28u) : 0u;
         if ((tb & TRAIT_EXPLOSIVE) != 0u && temp_b >= materials[mb].color_ignite.w) {
-            b.x = pack_cell_x(u_fire_mat_id, PHASE_POWDER, 24u, encode_temp_c(800.0), FLAG_BURNING | FLAG_REACTION_LATCHED);
-            b.y = pack_cell_y(pack_powder_vel(0u, 0, -2), 20u, cell_seed(b), 0u);
+            b.x = pack_cell_x(u_fire_mat_id, PHASE_POWDER, 24u, encode_temp_c(920.0), FLAG_BURNING);
+            b.y = pack_cell_y(pack_powder_vel(0u, 0, 0), 26u, cell_seed(b), 0u);
+            a.x = pack_cell_x(ma, cell_phase(a), cell_integrity(a), encode_temp_c(920.0), cell_flags(a));
             spawn_explosion_force(wb);
             return;
         }
@@ -154,9 +156,11 @@ void main() {
                             else if (ph == PHASE_BIO_SOLID && (nt & TRAIT_SOIL_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
                             else if (nph == PHASE_STATIC_SOLID || nph == PHASE_BIO_SOLID) best = max(best, cell_core(nc));
                         }
-                        ivec2 sp = clamp(wp / 8, ivec2(0), imageSize(u_support_coarse) - ivec2(1));
-                        if ((imageLoad(u_support_coarse, sp).r & 0xFFFu) == 0u) {
-                            best = min(best, (cell_core(c) > 256u) ? (cell_core(c) - 256u) : 0u);
+                        if (ph == PHASE_STATIC_SOLID) {
+                            ivec2 sp = clamp(wp / 8, ivec2(0), imageSize(u_support_coarse) - ivec2(1));
+                            if ((imageLoad(u_support_coarse, sp).r & 0xFFFu) == 0u) {
+                                best = min(best, (cell_core(c) > 256u) ? (cell_core(c) - 256u) : 0u);
+                            }
                         }
                         sup = (best > decay) ? (best - decay) : 0u;
                     }
@@ -194,25 +198,6 @@ void main() {
                 apply_pair_laws(w[ib], c[ib], w[ia], c[ia]);
             }
 
-            // Layer 1 Self-Decay: fire_powder burns out naturally when aux_life hits 0
-            for (int i = 0; i < 4; ++i) {
-                uint mid = cell_mat_id(c[i]);
-                if (mid == 0u || mid >= 1023u) continue;
-                if (cell_phase(c[i]) == PHASE_POWDER && (materials[mid].meta0.x & TRAIT_BURNING) != 0u) {
-                    if ((cell_flags(c[i]) & FLAG_REACTION_LATCHED) == 0u) {
-                        uint aux = cell_aux_life(c[i]);
-                        uint fh = hash_u32(w[i], u_frame_id, sub + 17u);
-                        uint drop = 1u + (fh & 1u);
-                        if (aux <= drop) {
-                            c[i] = uvec2(0u);
-                        } else {
-                            c[i].x |= (FLAG_REACTION_LATCHED << 28u);
-                            c[i].y = pack_cell_y(cell_core(c[i]), aux - drop, cell_seed(c[i]), cell_dir_meta(c[i]));
-                        }
-                    }
-                }
-            }
-
             // Layer 2 O(1) Custom Rules gated by FLAG_HAS_CUSTOM_RULE
             for (int i = 0; i < 4; ++i) {
                 uint mid = cell_mat_id(c[i]);
@@ -247,12 +232,20 @@ void main() {
                         uint aux = cell_aux_life(c[i]);
                         if (aux >= rule.act_u.w) {
                             int chosen = -1;
+                            uint pat = rule.act_u.z;
+                            int src_y = i / 2;
+                            int src_x = i & 1;
                             for (int j = 0; j < 4; ++j) {
                                 int cand = int((uint(j) + h) & 3u);
-                                if (cand != i && cell_mat_id(c[cand]) == 0u) {
-                                    chosen = cand;
-                                    break;
-                                }
+                                if (cand == i || cell_mat_id(c[cand]) != 0u) continue;
+                                int dy = (cand / 2) - src_y;
+                                int dx = (cand & 1) - src_x;
+                                bool ok = true;
+                                if (pat == GROW_UP) ok = (dy < 0 && dx == 0);
+                                else if (pat == GROW_BRANCH_UP) ok = (dy < 0);
+                                else if (pat == GROW_DOWN || pat == GROW_HANG_DOWN) ok = (dy > 0 && dx == 0);
+                                else if (pat == GROW_DOWN_BRANCH) ok = (dy > 0);
+                                if (ok) { chosen = cand; break; }
                             }
                             if (chosen >= 0) {
                                 uint cid = rule.act_u.y;
@@ -281,11 +274,24 @@ void main() {
         barrier();
     }
 
+    // Layer 1 Self-Decay (runs ONCE per frame after both reaction substeps) + writeback
     for (int dy = lid.y; dy < 32; dy += 16) {
         for (int dx = lid.x; dx < 32; dx += 16) {
             ivec2 wp = tile_origin + ivec2(dx, dy);
             if (wp.x >= 0 && wp.y >= 0 && wp.x < u_grid_size.x && wp.y < u_grid_size.y) {
-                imageStore(u_cells_out, wp, uvec4(s_tile[dy + 1][dx + 1], 0u, 0u));
+                uvec2 out_c = s_tile[dy + 1][dx + 1];
+                uint mid = cell_mat_id(out_c);
+                if (mid != 0u && mid < 1023u && cell_phase(out_c) == PHASE_POWDER && (materials[mid].meta0.x & TRAIT_BURNING) != 0u) {
+                    uint aux = cell_aux_life(out_c);
+                    uint fh = hash_u32(wp, u_frame_id, 99u);
+                    uint drop = 1u + (fh & 1u);
+                    if (aux <= drop) {
+                        out_c = uvec2(0u);
+                    } else {
+                        out_c.y = pack_cell_y(cell_core(out_c), aux - drop, cell_seed(out_c), cell_dir_meta(out_c));
+                    }
+                }
+                imageStore(u_cells_out, wp, uvec4(out_c, 0u, 0u));
             }
         }
     }

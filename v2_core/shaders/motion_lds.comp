@@ -51,6 +51,10 @@ void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
     if (mid == 0u || mid >= 1023u || (ph != PHASE_POWDER && ph != PHASE_LIQUID)) {
         return;
     }
+    // Keep freshly detonated fire anchored for a few frames so explosive chain-reaction propagates
+    if ((materials[mid].meta0.x & TRAIT_BURNING) != 0u && cell_aux_life(cell) > 20u) {
+        return;
+    }
 
     for (uint i = 0u; i < min(force_count, 64u); ++i) {
         ForceSource f = forces[i];
@@ -237,6 +241,18 @@ void main() {
                 }
 
                 if (row == 0) { c0 = L; c1 = R; } else { c2 = L; c3 = R; }
+            }
+
+            // 2b) Diagonal multi-liquid density flattening (oil/water interface levels faster)
+            {
+                uint m0 = cell_mat_id(c0), m3 = cell_mat_id(c3);
+                if (m0 != 0u && m3 != 0u && m0 < 1023u && m3 < 1023u && m0 != m3 && cell_phase(c0) == PHASE_LIQUID && cell_phase(c3) == PHASE_LIQUID) {
+                    if (materials[m0].phys0.x > materials[m3].phys0.x) { uvec2 tmp = c0; c0 = c3; c3 = tmp; }
+                }
+                uint m1 = cell_mat_id(c1), m2 = cell_mat_id(c2);
+                if (m1 != 0u && m2 != 0u && m1 < 1023u && m2 < 1023u && m1 != m2 && cell_phase(c1) == PHASE_LIQUID && cell_phase(c2) == PHASE_LIQUID) {
+                    if (materials[m1].phys0.x > materials[m2].phys0.x) { uvec2 tmp = c1; c1 = c2; c2 = tmp; }
+                }
             }
 
             // 3) Diagonal powder avalanche (hash-symmetrized)
