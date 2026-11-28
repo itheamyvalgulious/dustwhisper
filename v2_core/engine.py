@@ -191,7 +191,7 @@ class V2GpuEngine:
         self.liq_coarse.bind_to_image(0, read=True, write=True)
         self.prog_liq_sor["u_omega"].value = 1.65
         self.prog_liq_sor["u_stage"].value = 0
-        for _ in range(4):
+        for _ in range(8):
             for color in (0, 1):
                 self.prog_liq_sor["u_color"].value = color
                 self.prog_liq_sor.run(_div_ceil(self.lc_w, 16), _div_ceil(self.lc_h, 16), 1)

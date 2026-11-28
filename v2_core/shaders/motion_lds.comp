@@ -142,13 +142,13 @@ void main() {
                     int m_bot = (mb != 0u) ? int(cell_core(bot)) : 0;
                     uvec2 tmpl = (mt != 0u) ? top : bot;
 
-                    int bias = clamp(int(round(-liq_vel.y * 32.0)), -16, 16);
-                    int k_eff = max(0, LIQUID_K_COMP - max(0, bias));
+                    int bias = clamp(int(round(-liq_vel.y * 256.0)), -512, 512);
+                    int k_eff = max(0, LIQUID_K_COMP - max(0, bias / 8));
                     int S = m_top + m_bot;
                     int nb, nt;
                     if (S <= LIQUID_MASS_FULL) {
-                        if (bias > 0 && m_bot > LIQUID_MASS_FULL / 2) {
-                            int push = min(m_bot - LIQUID_MASS_FULL / 2, bias * 32);
+                        if (bias > 8 && m_bot > LIQUID_MASS_FULL / 2) {
+                            int push = min(m_bot - LIQUID_MASS_FULL / 2, bias * 2);
                             nb = S - push;
                             nt = push;
                         } else {
@@ -157,12 +157,15 @@ void main() {
                         }
                     } else if (S <= 2 * LIQUID_MASS_FULL + k_eff) {
                         nb = LIQUID_MASS_FULL + ((S - LIQUID_MASS_FULL) * k_eff) / max(1, LIQUID_MASS_FULL + k_eff);
-                        if (bias > 0) {
-                            nb -= min(nb - LIQUID_MASS_FULL / 2, bias * 32);
+                        if (bias > 8) {
+                            nb -= min(nb - LIQUID_MASS_FULL / 2, bias * 2);
                         }
                         nt = S - nb;
                     } else {
                         nb = min(LIQUID_MASS_MAX, (S + k_eff + 1) / 2);
+                        if (bias > 8) {
+                            nb = max(LIQUID_MASS_FULL, nb - bias);
+                        }
                         nt = S - nb;
                     }
 
@@ -216,7 +219,7 @@ void main() {
                     int m_r = (mr != 0u) ? int(cell_core(R)) : 0;
                     uvec2 tmpl = (ml != 0u) ? L : R;
 
-                    int adv = clamp(int(round(liq_vel.x * 128.0)), -512, 512);
+                    int adv = clamp(int(round(liq_vel.x * 1024.0)), -1536, 1536);
                     int diff = (m_l - m_r) + adv;
                     if ((m_r == 0 && m_l < LIQUID_MIN_SPREAD) || (m_l == 0 && m_r < LIQUID_MIN_SPREAD)) {
                         if ((h & 1u) == 0u && m_r == 0) { m_r = m_l; m_l = 0; }

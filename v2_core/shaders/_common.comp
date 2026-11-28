@@ -44,7 +44,7 @@ const uint ACT_SPAWN_FORCE   = 6u;
 
 const int LIQUID_MASS_FULL       = 2048;
 const int LIQUID_MASS_MAX        = 4095;
-const int LIQUID_K_COMP          = 2;
+const int LIQUID_K_COMP          = 16;
 const int LIQUID_MIN_SPREAD      = 16;
 const int LIQUID_REACT_MIN_MASS  = 512;
 const uint SUPPORT_ANCHOR        = 4095u;

@@ -25,7 +25,7 @@ OPTICS_DIV = 2
 # Compressible-mass liquid fixed-point constants (12-bit: 0..4095)
 LIQUID_MASS_FULL = 2048
 LIQUID_MASS_MAX = 4095
-LIQUID_K_COMP = 2  # Supports up to (4095 - 2048) // 2 = 1023 cells hydrostatic depth
+LIQUID_K_COMP = 16  # 8x stronger fine hydrostatic pressure; coarse SOR handles screen-wide head
 LIQUID_MIN_SPREAD = 16
 LIQUID_REACT_MIN_MASS = 512
 

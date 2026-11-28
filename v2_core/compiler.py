@@ -730,7 +730,7 @@ def build_default_compiler() -> SpellMaterialCompiler:
             (0.46, 0.30, 0.16),
             traits=Trait.ORGANIC | Trait.FLAMMABLE,
             density=0.95,
-            support_decay=280,
+            support_decay=96,
             base_integrity=90.0,
             ignite_temp=175.0,
             custom_rules=(
@@ -757,7 +757,7 @@ def build_default_compiler() -> SpellMaterialCompiler:
             (0.55, 0.36, 0.18),
             traits=Trait.ORGANIC | Trait.FLAMMABLE,
             density=0.85,
-            support_decay=260,
+            support_decay=96,
             base_integrity=115.0,
             ignite_temp=160.0,
             custom_rules=(
@@ -789,7 +789,7 @@ def build_default_compiler() -> SpellMaterialCompiler:
                 ),
             ),
         ),
-        MaterialSpec(ID_LEAF, "leaf_solid", "树叶", Phase.BIO_SOLID, (0.24, 0.72, 0.28), traits=Trait.ORGANIC | Trait.FLAMMABLE, density=0.35, support_decay=512, base_integrity=35.0, ignite_temp=110.0),
+        MaterialSpec(ID_LEAF, "leaf_solid", "树叶", Phase.BIO_SOLID, (0.24, 0.72, 0.28), traits=Trait.ORGANIC | Trait.FLAMMABLE, density=0.35, support_decay=220, base_integrity=35.0, ignite_temp=110.0),
         MaterialSpec(
             ID_VINE,
             "vine_solid",
@@ -798,7 +798,7 @@ def build_default_compiler() -> SpellMaterialCompiler:
             (0.18, 0.62, 0.24),
             traits=Trait.ORGANIC | Trait.FLAMMABLE,
             density=0.6,
-            support_decay=320,
+            support_decay=96,
             base_integrity=55.0,
             ignite_temp=125.0,
             custom_rules=(
@@ -825,7 +825,7 @@ def build_default_compiler() -> SpellMaterialCompiler:
             (0.32, 0.66, 0.22),
             traits=Trait.ORGANIC | Trait.FLAMMABLE,
             density=0.5,
-            support_decay=640,
+            support_decay=240,
             base_integrity=30.0,
             ignite_temp=120.0,
             custom_rules=(

@@ -242,63 +242,62 @@ class V2ReferenceSim:
         # Clear REACTION_LATCHED bit at start of pass
         self.cells[:, :, 0] &= np.uint32((~(int(CellFlag.REACTION_LATCHED) << 28)) & 0xFFFFFFFF)
 
-        # 1) Fine support update for STATIC_SOLID and BIO_SOLID
-        new_support = np.zeros((self.height, self.width), dtype=np.int32)
-        for y in range(self.height):
-            for x in range(self.width):
-                cx = int(self.cells[y, x, 0])
-                mid = cx & 0x3FF
-                if mid == 0:
-                    continue
-                spec = self.compiler.materials_by_id[mid]
-                phase = Phase((cx >> 10) & 0x3)
-                if spec.traits & (Trait.HARD_ANCHOR | Trait.SOIL_ANCHOR):
-                    new_support[y, x] = SUPPORT_ANCHOR
-                elif phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
-                    if y == self.height - 1:
+        # 1) 4-iteration Fine support update (mirrors 4x LDS loop in reactions_lds.comp)
+        for siter in range(4):
+            new_support = np.zeros((self.height, self.width), dtype=np.int32)
+            for y in range(self.height):
+                for x in range(self.width):
+                    cx = int(self.cells[y, x, 0])
+                    mid = cx & 0x3FF
+                    if mid == 0:
+                        continue
+                    spec = self.compiler.materials_by_id[mid]
+                    phase = Phase((cx >> 10) & 0x3)
+                    if spec.traits & (Trait.HARD_ANCHOR | Trait.SOIL_ANCHOR):
                         new_support[y, x] = SUPPORT_ANCHOR
-                    else:
-                        best = 0
-                        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                            nx, ny = x + dx, y + dy
-                            if 0 <= nx < self.width and 0 <= ny < self.height:
-                                ncx = int(self.cells[ny, nx, 0])
-                                nmid = ncx & 0x3FF
-                                if nmid == 0:
-                                    continue
-                                nspec = self.compiler.materials_by_id[nmid]
-                                nphase = Phase((ncx >> 10) & 0x3)
-                                if nspec.traits & Trait.HARD_ANCHOR:
-                                    best = max(best, SUPPORT_ANCHOR)
-                                elif phase == Phase.BIO_SOLID and (nspec.traits & Trait.SOIL_ANCHOR):
-                                    best = max(best, SUPPORT_ANCHOR)
-                                elif nphase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
-                                    best = max(best, int(self.cells[ny, nx, 1]) & 0xFFF)
-                        # Cap by coarse reachability when coarse block is disconnected
-                        sy, sx = y // COARSE_SUPPORT_DIV, x // COARSE_SUPPORT_DIV
-                        if self.support_coarse[sy, sx] == 0:
-                            best = min(best, max(0, (int(self.cells[y, x, 1]) & 0xFFF) - spec.support_decay * 4))
-                        new_support[y, x] = max(0, best - spec.support_decay)
+                    elif phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
+                        if y == self.height - 1:
+                            new_support[y, x] = SUPPORT_ANCHOR
+                        else:
+                            best = 0
+                            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                nx, ny = x + dx, y + dy
+                                if 0 <= nx < self.width and 0 <= ny < self.height:
+                                    ncx = int(self.cells[ny, nx, 0])
+                                    nmid = ncx & 0x3FF
+                                    if nmid == 0:
+                                        continue
+                                    nspec = self.compiler.materials_by_id[nmid]
+                                    nphase = Phase((ncx >> 10) & 0x3)
+                                    if nspec.traits & Trait.HARD_ANCHOR:
+                                        best = max(best, SUPPORT_ANCHOR)
+                                    elif phase == Phase.BIO_SOLID and (nspec.traits & Trait.SOIL_ANCHOR):
+                                        best = max(best, SUPPORT_ANCHOR)
+                                    elif nphase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
+                                        best = max(best, int(self.cells[ny, nx, 1]) & 0xFFF)
+                            sy, sx = y // COARSE_SUPPORT_DIV, x // COARSE_SUPPORT_DIV
+                            if self.support_coarse[sy, sx] == 0:
+                                best = min(best, max(0, (int(self.cells[y, x, 1]) & 0xFFF) - 256))
+                            new_support[y, x] = max(0, best - spec.support_decay)
 
-        for y in range(self.height):
-            for x in range(self.width):
-                cx = int(self.cells[y, x, 0])
-                mid = cx & 0x3FF
-                if mid == 0:
-                    continue
-                phase = Phase((cx >> 10) & 0x3)
-                if phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
-                    sup = int(new_support[y, x])
-                    if sup == 0:
-                        # Detach into POWDER (falls immediately!)
-                        _, _, integ, tq, flags = unpack_cell_x(cx)
-                        _, aux, seed, dmeta = unpack_cell_y(int(self.cells[y, x, 1]))
-                        self.cells[y, x, 0] = pack_cell_x(mid, Phase.POWDER, integ, tq, flags)
-                        self.cells[y, x, 1] = pack_cell_y(pack_powder_scalar(0, 0, 1), aux, seed, dmeta)
-                        self.terrain_dirty = True
-                    else:
-                        cy = int(self.cells[y, x, 1])
-                        self.cells[y, x, 1] = (cy & ~0xFFF) | (sup & 0xFFF)
+            for y in range(self.height):
+                for x in range(self.width):
+                    cx = int(self.cells[y, x, 0])
+                    mid = cx & 0x3FF
+                    if mid == 0:
+                        continue
+                    phase = Phase((cx >> 10) & 0x3)
+                    if phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID):
+                        sup = int(new_support[y, x])
+                        if sup == 0 and siter == 3:
+                            _, _, integ, tq, flags = unpack_cell_x(cx)
+                            _, aux, seed, dmeta = unpack_cell_y(int(self.cells[y, x, 1]))
+                            self.cells[y, x, 0] = pack_cell_x(mid, Phase.POWDER, integ, tq, flags)
+                            self.cells[y, x, 1] = pack_cell_y(pack_powder_scalar(0, 0, 1), aux, seed, dmeta)
+                            self.terrain_dirty = True
+                        else:
+                            cy = int(self.cells[y, x, 1])
+                            self.cells[y, x, 1] = (cy & ~0xFFF) | (sup & 0xFFF)
 
         # 2) Two-substep 2x2 Margolus reactions (zero race conditions, covers all 8 neighbors)
         for sub, (ox, oy) in enumerate(((0, 0), (1, 1))):

@@ -53,8 +53,8 @@ void main() {
             if ((tr & TRAIT_EMITS_GAS) != 0u) {
                 uint gid = materials[mid].transitions.w;
                 float rate = materials[mid].temps.w;
-                if (gid < 4u) c0[gid] = max(0.0, c0[gid] + rate);
-                else if (gid < 8u) c1[gid - 4u] = max(0.0, c1[gid - 4u] + rate);
+                if (gid < 4u) c0[gid] = clamp(c0[gid] + rate, 0.0, 2.0);
+                else if (gid < 8u) c1[gid - 4u] = clamp(c1[gid - 4u] + rate, 0.0, 2.0);
             }
         }
     }

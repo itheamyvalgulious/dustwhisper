@@ -36,13 +36,14 @@ void main() {
         }
     }
 
-    // Composite 4-channel typed light (visible, holy, chaos, magic)
+    // Composite 4-channel typed light with soft Reinhard tone mapping (prevents whiteout blow-out)
     vec4 ld = texture(u_light_dose, v_uv);
-    vec3 light_tint = vec3(1.0, 0.96, 0.88) * ld.r
-                    + vec3(1.0, 0.94, 0.55) * ld.g
-                    + vec3(0.92, 0.25, 0.88) * ld.b
-                    + vec3(0.28, 0.85, 1.00) * ld.a;
-    col = col * (0.45 + 0.55 * clamp(light_tint, 0.0, 1.8)) + light_tint * 0.18;
+    vec3 light_raw = vec3(1.0, 0.95, 0.85) * ld.r
+                   + vec3(1.0, 0.92, 0.50) * ld.g
+                   + vec3(0.92, 0.25, 0.88) * ld.b
+                   + vec3(0.28, 0.85, 1.00) * ld.a;
+    vec3 light_tm = light_raw / (vec3(1.0) + light_raw * 0.85);
+    col = col * (0.50 + 0.70 * light_tm) + light_tm * 0.08;
 
     // Composite translucent gases
     vec4 g0 = texture(u_gas_c0, v_uv);
@@ -52,8 +53,12 @@ void main() {
                  + vec3(0.32, 0.24, 0.14) * g0.w
                  + vec3(0.95, 0.55, 0.22) * g1.x
                  + vec3(0.70, 0.18, 0.82) * g1.y;
-    float gas_alpha = clamp(g0.y + g0.z + g0.w + g1.x + g1.y, 0.0, 0.65);
-    col = mix(col, gas_col / max(0.001, gas_alpha), gas_alpha * 0.6);
+    float gas_total = g0.y + g0.z + g0.w + g1.x + g1.y;
+    if (gas_total > 0.001) {
+        vec3 gas_rgb = gas_col / gas_total;
+        float gas_alpha = clamp(gas_total * 0.28, 0.0, 0.50);
+        col = mix(col, gas_rgb, gas_alpha);
+    }
 
     frag_color = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

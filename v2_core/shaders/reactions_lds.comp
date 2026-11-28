@@ -126,51 +126,52 @@ void main() {
     }
     barrier();
 
-    // 1) Fine support update for STATIC_SOLID and BIO_SOLID
-    for (int dy = lid.y; dy < 32; dy += 16) {
-        for (int dx = lid.x; dx < 32; dx += 16) {
-            ivec2 lp = ivec2(dx + 1, dy + 1);
-            ivec2 wp = tile_origin + ivec2(dx, dy);
-            uvec2 c = s_tile[lp.y][lp.x];
-            uint mid = cell_mat_id(c);
-            uint ph  = cell_phase(c);
-            if (mid != 0u && mid < 1023u && (ph == PHASE_STATIC_SOLID || ph == PHASE_BIO_SOLID)) {
-                uint traits = materials[mid].meta0.x;
-                uint decay  = materials[mid].meta0.w;
-                uint sup = 0u;
-                if ((traits & (TRAIT_HARD_ANCHOR | TRAIT_SOIL_ANCHOR)) != 0u || wp.y >= u_grid_size.y - 1) {
-                    sup = SUPPORT_ANCHOR;
-                } else {
-                    const ivec2 NB[4] = ivec2[4](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
-                    uint best = 0u;
-                    for (int i = 0; i < 4; ++i) {
-                        uvec2 nc = s_tile[lp.y + NB[i].y][lp.x + NB[i].x];
-                        uint nmid = cell_mat_id(nc);
-                        if (nmid == 0u || nmid >= 1023u) continue;
-                        uint nt = materials[nmid].meta0.x;
-                        uint nph = cell_phase(nc);
-                        if ((nt & TRAIT_HARD_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
-                        else if (ph == PHASE_BIO_SOLID && (nt & TRAIT_SOIL_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
-                        else if (nph == PHASE_STATIC_SOLID || nph == PHASE_BIO_SOLID) best = max(best, cell_core(nc));
+    // 1) 4-iteration Fine Support Relaxation inside LDS (0 extra global passes, crisp 10-frame cut collapse)
+    for (int siter = 0; siter < 4; ++siter) {
+        for (int dy = lid.y; dy < 32; dy += 16) {
+            for (int dx = lid.x; dx < 32; dx += 16) {
+                ivec2 lp = ivec2(dx + 1, dy + 1);
+                ivec2 wp = tile_origin + ivec2(dx, dy);
+                uvec2 c = s_tile[lp.y][lp.x];
+                uint mid = cell_mat_id(c);
+                uint ph  = cell_phase(c);
+                if (mid != 0u && mid < 1023u && (ph == PHASE_STATIC_SOLID || ph == PHASE_BIO_SOLID)) {
+                    uint traits = materials[mid].meta0.x;
+                    uint decay  = materials[mid].meta0.w;
+                    uint sup = 0u;
+                    if ((traits & (TRAIT_HARD_ANCHOR | TRAIT_SOIL_ANCHOR)) != 0u || wp.y >= u_grid_size.y - 1) {
+                        sup = SUPPORT_ANCHOR;
+                    } else {
+                        const ivec2 NB[4] = ivec2[4](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
+                        uint best = 0u;
+                        for (int i = 0; i < 4; ++i) {
+                            uvec2 nc = s_tile[lp.y + NB[i].y][lp.x + NB[i].x];
+                            uint nmid = cell_mat_id(nc);
+                            if (nmid == 0u || nmid >= 1023u) continue;
+                            uint nt = materials[nmid].meta0.x;
+                            uint nph = cell_phase(nc);
+                            if ((nt & TRAIT_HARD_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
+                            else if (ph == PHASE_BIO_SOLID && (nt & TRAIT_SOIL_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
+                            else if (nph == PHASE_STATIC_SOLID || nph == PHASE_BIO_SOLID) best = max(best, cell_core(nc));
+                        }
+                        ivec2 sp = clamp(wp / 8, ivec2(0), imageSize(u_support_coarse) - ivec2(1));
+                        if ((imageLoad(u_support_coarse, sp).r & 0xFFFu) == 0u) {
+                            best = min(best, (cell_core(c) > 256u) ? (cell_core(c) - 256u) : 0u);
+                        }
+                        sup = (best > decay) ? (best - decay) : 0u;
                     }
-                    ivec2 sp = clamp(wp / 8, ivec2(0), imageSize(u_support_coarse) - ivec2(1));
-                    if (imageLoad(u_support_coarse, sp).r == 0u) {
-                        uint cur = cell_core(c);
-                        best = min(best, (cur > decay * 4u) ? (cur - decay * 4u) : 0u);
+                    if (sup == 0u && siter == 3) {
+                        c.x = pack_cell_x(mid, PHASE_POWDER, cell_integrity(c), cell_temp_q(c), cell_flags(c));
+                        c.y = pack_cell_y(pack_powder_vel(0u, 0, 1), cell_aux_life(c), cell_seed(c), cell_dir_meta(c));
+                    } else {
+                        c.y = (c.y & ~0xFFFu) | (sup & 0xFFFu);
                     }
-                    sup = (best > decay) ? (best - decay) : 0u;
+                    s_tile[lp.y][lp.x] = c;
                 }
-                if (sup == 0u) {
-                    c.x = pack_cell_x(mid, PHASE_POWDER, cell_integrity(c), cell_temp_q(c), cell_flags(c));
-                    c.y = pack_cell_y(pack_powder_vel(0u, 0, 1), cell_aux_life(c), cell_seed(c), cell_dir_meta(c));
-                } else {
-                    c.y = (c.y & ~0xFFFu) | (sup & 0xFFFu);
-                }
-                s_tile[lp.y][lp.x] = c;
             }
         }
+        barrier();
     }
-    barrier();
 
     // 2) Two-substep 2x2 Margolus reactions (covers all 8 neighbors with zero race conditions)
     const ivec2 ROFF[2] = ivec2[2](ivec2(0, 0), ivec2(1, 1));
@@ -191,6 +192,25 @@ void main() {
                 int ib = PAIRS[p].y;
                 apply_pair_laws(w[ia], c[ia], w[ib], c[ib]);
                 apply_pair_laws(w[ib], c[ib], w[ia], c[ia]);
+            }
+
+            // Layer 1 Self-Decay: fire_powder burns out naturally when aux_life hits 0
+            for (int i = 0; i < 4; ++i) {
+                uint mid = cell_mat_id(c[i]);
+                if (mid == 0u || mid >= 1023u) continue;
+                if (cell_phase(c[i]) == PHASE_POWDER && (materials[mid].meta0.x & TRAIT_BURNING) != 0u) {
+                    if ((cell_flags(c[i]) & FLAG_REACTION_LATCHED) == 0u) {
+                        uint aux = cell_aux_life(c[i]);
+                        uint fh = hash_u32(w[i], u_frame_id, sub + 17u);
+                        uint drop = 1u + (fh & 1u);
+                        if (aux <= drop) {
+                            c[i] = uvec2(0u);
+                        } else {
+                            c[i].x |= (FLAG_REACTION_LATCHED << 28u);
+                            c[i].y = pack_cell_y(cell_core(c[i]), aux - drop, cell_seed(c[i]), cell_dir_meta(c[i]));
+                        }
+                    }
+                }
             }
 
             // Layer 2 O(1) Custom Rules gated by FLAG_HAS_CUSTOM_RULE
