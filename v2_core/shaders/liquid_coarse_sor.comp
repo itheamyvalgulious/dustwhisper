@@ -49,7 +49,7 @@ void main() {
             ivec2 np = p + NB[i];
             if (np.x >= 0 && np.y >= 0 && np.x < sz.x && np.y < sz.y) {
                 vec4 nv = imageLoad(u_liq_coarse, np);
-                if (nv.x >= 0.0) {
+                if (nv.x > 0.01) {
                     acc += nv.y + HEAD[i];
                     cnt += 1.0;
                 }
@@ -63,8 +63,8 @@ void main() {
     } else {
         vec4 vl = (p.x > 0) ? imageLoad(u_liq_coarse, p + ivec2(-1, 0)) : cur;
         vec4 vr = (p.x + 1 < sz.x) ? imageLoad(u_liq_coarse, p + ivec2(1, 0)) : cur;
-        float pl = (vl.x >= 0.0) ? vl.y : cur.y;
-        float pr = (vr.x >= 0.0) ? vr.y : cur.y;
+        float pl = (vl.x > 0.01) ? vl.y : cur.y;
+        float pr = (vr.x > 0.01) ? vr.y : cur.y;
         cur.z = -0.5 * (pr - pl);
         float gy = 0.0;
         float gcnt = 0.0;

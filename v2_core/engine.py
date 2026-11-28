@@ -77,6 +77,14 @@ class V2GpuEngine:
         self.particles_b = ctx.buffer(reserve=16 + MAX_PARTICLES * _PARTICLE_BYTES)
         self.deposit_lock = ctx.buffer(reserve=self.width * self.height * 4)
 
+        # Zero-initialize all textures so no driver/llvmpipe garbage or NaNs persist
+        for tex in (
+            self.cells_a, self.cells_b, self.liq_coarse, self.sup_a, self.sup_b,
+            self.gas_c0_a, self.gas_c0_b, self.gas_c1_a, self.gas_c1_b,
+            self.env_th_a, self.env_th_b, self.gas_flow, self.light_a, self.light_b,
+        ):
+            tex.write(bytes(tex.size[0] * tex.size[1] * tex.components * int(tex.dtype[1:])))
+
         # Initialize particle header: (count=0, max=MAX_PARTICLES, 0, 0)
         hdr = struct.pack("<4I", 0, MAX_PARTICLES, 0, 0)
         self.particles_a.write(hdr, offset=0)
@@ -183,7 +191,7 @@ class V2GpuEngine:
         self.liq_coarse.bind_to_image(0, read=True, write=True)
         self.prog_liq_sor["u_omega"].value = 1.65
         self.prog_liq_sor["u_stage"].value = 0
-        for _ in range(2):
+        for _ in range(4):
             for color in (0, 1):
                 self.prog_liq_sor["u_color"].value = color
                 self.prog_liq_sor.run(_div_ceil(self.lc_w, 16), _div_ceil(self.lc_h, 16), 1)
@@ -234,4 +242,4 @@ class V2GpuEngine:
         self.prog_render["u_gas_c1"].value = 2
         self.prog_render["u_light_dose"].value = 3
         self.prog_render["u_grid_size"].value = (self.width, self.height)
-        self.fullscreen_vao.render()
+        self.fullscreen_vao.render(vertices=3)

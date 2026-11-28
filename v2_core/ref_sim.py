@@ -517,7 +517,7 @@ class V2ReferenceSim:
                         cnt = 0
                         for dx, dy, head in ((-1, 0, 0.0), (1, 0, 0.0), (0, -1, 1.0), (0, 1, -1.0)):
                             nx, ny = cx + dx, cy + dy
-                            if 0 <= nx < self.lc_w and 0 <= ny < self.lc_h and not self.liq_solid[ny, nx]:
+                            if 0 <= nx < self.lc_w and 0 <= ny < self.lc_h and self.liq_fill[ny, nx] > 0.01:
                                 acc += float(self.liq_p[ny, nx]) + head
                                 cnt += 1
                         if cnt > 0:
