@@ -1,0 +1,286 @@
+#version 430 core
+// Tile-Shifted 32x32 Shared-Memory (LDS) 8-Substep Margolus Motion & Compressible-Mass Liquid Solver
+// 1 workgroup = 16x16 threads handling a 32x32 interior tile (+2px halo = 36x36 LDS)
+// 2 global passes/frame shifted by (0,0) and (16,16) => 16 local substeps/frame with zero seam passes.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// #include "_common.comp"
+
+layout(rg32ui, binding = 0) readonly  uniform uimage2D u_cells_in;
+layout(rg32ui, binding = 1) writeonly uniform uimage2D u_cells_out;
+layout(rgba16f, binding = 2) readonly uniform image2D  u_liq_coarse;
+
+layout(std430, binding = 0) readonly buffer MaterialTableBuf {
+    MaterialEntry materials[1024];
+};
+
+layout(std430, binding = 1) readonly buffer ForceSourceBuf {
+    uint force_count;
+    uint _fpad0;
+    uint _fpad1;
+    uint _fpad2;
+    ForceSource forces[64];
+};
+
+layout(std430, binding = 2) buffer ParticleBuf {
+    uint particle_count;
+    uint max_particles;
+    uint _ppad0;
+    uint _ppad1;
+    ActiveParticle particles[];
+};
+
+uniform ivec2 u_grid_size;
+uniform ivec2 u_tile_shift; // (0,0) on pass 0, (16,16) on pass 1
+uniform uint  u_frame_id;
+uniform uint  u_pass_id;
+
+shared uvec2 s_tile[36][36];
+
+uvec2 load_clamped(ivec2 p) {
+    if (p.x < 0 || p.y < 0 || p.x >= u_grid_size.x || p.y >= u_grid_size.y) {
+        // Out-of-bounds treated as immovable static wall sentinel
+        return uvec2(pack_cell_x(1023u, PHASE_STATIC_SOLID, 255u, 14u, 0u), SUPPORT_ANCHOR);
+    }
+    return imageLoad(u_cells_in, p).xy;
+}
+
+void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
+    uint mid = cell_mat_id(cell);
+    uint ph  = cell_phase(cell);
+    if (mid == 0u || mid >= 1023u || (ph != PHASE_POWDER && ph != PHASE_LIQUID)) {
+        return;
+    }
+
+    // 1) Force-source blast promotion
+    for (uint i = 0u; i < min(force_count, 64u); ++i) {
+        ForceSource f = forces[i];
+        vec2 d = vec2(world_pos) - f.pos;
+        float dist2 = dot(d, d);
+        if (dist2 > 0.01 && dist2 <= f.radius * f.radius) {
+            float dist = sqrt(dist2);
+            float scale = f.strength * (1.0 - dist / f.radius);
+            vec2 v = (d / dist) * scale;
+            if (dot(v, v) >= 9.0) {
+                uint idx = atomicAdd(particle_count, 1u);
+                if (idx < max_particles) {
+                    particles[idx].pos = vec2(world_pos);
+                    particles[idx].vel = v;
+                    particles[idx].cell_payload = cell;
+                    particles[idx].flags = (ph == PHASE_LIQUID) ? 1u : 4u;
+                    particles[idx].ttl = 120u;
+                    cell = uvec2(0u, 0u);
+                } else {
+                    atomicAdd(particle_count, uint(-1));
+                }
+                return;
+            }
+        }
+    }
+
+    // 2) Free-fall promotion for accelerated powder
+    if (ph == PHASE_POWDER) {
+        ivec2 pv = unpack_powder_vel(cell_core(cell));
+        if (pv.y >= 3) {
+            uint idx = atomicAdd(particle_count, 1u);
+            if (idx < max_particles) {
+                particles[idx].pos = vec2(world_pos);
+                particles[idx].vel = vec2(float(pv.x), float(pv.y));
+                particles[idx].cell_payload = cell;
+                particles[idx].flags = 4u;
+                particles[idx].ttl = 120u;
+                cell = uvec2(0u, 0u);
+            } else {
+                atomicAdd(particle_count, uint(-1));
+            }
+        }
+    }
+}
+
+void main() {
+    ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * 32 - u_tile_shift;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
+    // Cooperative load 36x36 tile (+2px halo) into LDS
+    for (int dy = lid.y; dy < 36; dy += 16) {
+        for (int dx = lid.x; dx < 36; dx += 16) {
+            ivec2 wp = tile_origin + ivec2(dx - 2, dy - 2);
+            s_tile[dy][dx] = load_clamped(wp);
+        }
+    }
+    barrier();
+
+    const ivec2 OFFSETS[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+
+    // 8 Margolus 2x2 substeps purely inside LDS
+    for (uint step = 0u; step < 8u; ++step) {
+        ivec2 off = OFFSETS[(u_frame_id * 16u + u_pass_id * 8u + step) & 3u];
+        ivec2 lp = ivec2(2, 2) + lid * 2 + off;
+
+        if (lp.x < 35 && lp.y < 35) {
+            uvec2 c0 = s_tile[lp.y][lp.x];
+            uvec2 c1 = s_tile[lp.y][lp.x + 1];
+            uvec2 c2 = s_tile[lp.y + 1][lp.x];
+            uvec2 c3 = s_tile[lp.y + 1][lp.x + 1];
+
+            ivec2 wp = tile_origin + lp - ivec2(2, 2);
+            ivec2 cp = clamp(wp / 8, ivec2(0), imageSize(u_liq_coarse) - ivec2(1));
+            vec2 liq_vel = imageLoad(u_liq_coarse, cp).zw;
+            uint h = hash_u32(wp, u_frame_id, u_pass_id * 8u + step);
+
+            // 1) Vertical pairs: (c0, c2) and (c1, c3)
+            for (int col = 0; col < 2; ++col) {
+                uvec2 top = (col == 0) ? c0 : c1;
+                uvec2 bot = (col == 0) ? c2 : c3;
+                uint mt = cell_mat_id(top);
+                uint mb = cell_mat_id(bot);
+                uint pt = cell_phase(top);
+                uint pb = cell_phase(bot);
+
+                bool liq_pair = ((mt != 0u && mt < 1023u && pt == PHASE_LIQUID) && (mb == 0u || mb == mt))
+                             || ((mb != 0u && mb < 1023u && pb == PHASE_LIQUID) && (mt == 0u));
+
+                if (liq_pair) {
+                    int m_top = (mt != 0u) ? int(cell_core(top)) : 0;
+                    int m_bot = (mb != 0u) ? int(cell_core(bot)) : 0;
+                    uvec2 tmpl = (mt != 0u) ? top : bot;
+
+                    int bias = clamp(int(round(-liq_vel.y * 32.0)), -16, 16);
+                    int k_eff = max(0, LIQUID_K_COMP - max(0, bias));
+                    int S = m_top + m_bot;
+                    int nb, nt;
+                    if (S <= LIQUID_MASS_FULL) {
+                        if (bias > 0 && m_bot > LIQUID_MASS_FULL / 2) {
+                            int push = min(m_bot - LIQUID_MASS_FULL / 2, bias * 32);
+                            nb = S - push;
+                            nt = push;
+                        } else {
+                            nb = S;
+                            nt = 0;
+                        }
+                    } else if (S <= 2 * LIQUID_MASS_FULL + k_eff) {
+                        nb = LIQUID_MASS_FULL + ((S - LIQUID_MASS_FULL) * k_eff) / max(1, LIQUID_MASS_FULL + k_eff);
+                        if (bias > 0) {
+                            nb -= min(nb - LIQUID_MASS_FULL / 2, bias * 32);
+                        }
+                        nt = S - nb;
+                    } else {
+                        nb = min(LIQUID_MASS_MAX, (S + k_eff + 1) / 2);
+                        nt = S - nb;
+                    }
+
+                    top = (nt > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(nt)) : uvec2(0u);
+                    bot = (nb > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(nb)) : uvec2(0u);
+                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_LIQUID && mt != mb) {
+                    if (materials[mt].phys0.x > materials[mb].phys0.x) {
+                        uvec2 tmp = top; top = bot; bot = tmp;
+                    }
+                } else if (mt != 0u && mt < 1023u && pt == PHASE_POWDER && mb == 0u) {
+                    if ((materials[mt].meta0.x & TRAIT_NO_GRAVITY) == 0u) {
+                        ivec2 pv = unpack_powder_vel(cell_core(top));
+                        pv.y = min(7, pv.y + 1);
+                        top.y = (top.y & ~0xFFFu) | pack_powder_vel(0u, pv.x, pv.y);
+                        uvec2 tmp = top; top = bot; bot = tmp;
+                    }
+                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_POWDER && pb == PHASE_LIQUID) {
+                    if (materials[mt].phys0.x > materials[mb].phys0.x) {
+                        // 3-cell rotation sideways when adjacent top cell is Air
+                        if (col == 0 && cell_mat_id(c1) == 0u) {
+                            c1 = bot; bot = top; top = uvec2(0u);
+                        } else if (col == 1 && cell_mat_id(c0) == 0u) {
+                            c0 = bot; bot = top; top = uvec2(0u);
+                        } else {
+                            uvec2 tmp = top; top = bot; bot = tmp;
+                        }
+                    }
+                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_POWDER) {
+                    if (materials[mb].phys0.x < materials[mt].phys0.x) {
+                        uvec2 tmp = top; top = bot; bot = tmp;
+                    }
+                }
+
+                if (col == 0) { c0 = top; c2 = bot; } else { c1 = top; c3 = bot; }
+            }
+
+            // 2) Horizontal liquid flow on (c0, c1) and (c2, c3)
+            for (int row = 0; row < 2; ++row) {
+                uvec2 L = (row == 0) ? c0 : c2;
+                uvec2 R = (row == 0) ? c1 : c3;
+                uint ml = cell_mat_id(L);
+                uint mr = cell_mat_id(R);
+                uint pl = cell_phase(L);
+                uint pr = cell_phase(R);
+
+                bool liq_h = ((ml != 0u && ml < 1023u && pl == PHASE_LIQUID) && (mr == 0u || mr == ml))
+                          || ((mr != 0u && mr < 1023u && pr == PHASE_LIQUID) && (ml == 0u));
+                if (liq_h) {
+                    uint liq_id = (ml != 0u) ? ml : mr;
+                    int visc = int(materials[liq_id].meta0.z);
+                    int m_l = (ml != 0u) ? int(cell_core(L)) : 0;
+                    int m_r = (mr != 0u) ? int(cell_core(R)) : 0;
+                    uvec2 tmpl = (ml != 0u) ? L : R;
+
+                    int adv = clamp(int(round(liq_vel.x * 128.0)), -512, 512);
+                    int diff = (m_l - m_r) + adv;
+                    if ((m_r == 0 && m_l < LIQUID_MIN_SPREAD) || (m_l == 0 && m_r < LIQUID_MIN_SPREAD)) {
+                        if ((h & 1u) == 0u && m_r == 0) { m_r = m_l; m_l = 0; }
+                        else if ((h & 1u) == 1u && m_l == 0) { m_l = m_r; m_r = 0; }
+                    } else if (abs(diff) >= 2) {
+                        int flow = (diff * visc) / 512;
+                        if (flow == 0) flow = (diff > 0) ? 1 : -1;
+                        flow = clamp(flow, -m_r, m_l);
+                        m_l -= flow;
+                        m_r += flow;
+                    }
+
+                    L = (m_l > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_l)) : uvec2(0u);
+                    R = (m_r > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_r)) : uvec2(0u);
+                }
+
+                if (row == 0) { c0 = L; c1 = R; } else { c2 = L; c3 = R; }
+            }
+
+            // 3) Diagonal powder avalanche (hash-symmetrized)
+            bool left_first = ((h & 1u) == 0u);
+            for (int k = 0; k < 2; ++k) {
+                bool is_lr = (k == 0) ? left_first : !left_first;
+                if (is_lr) {
+                    uint ms = cell_mat_id(c0);
+                    if (ms != 0u && ms < 1023u && cell_phase(c0) == PHASE_POWDER && cell_mat_id(c3) == 0u && cell_mat_id(c1) == 0u) {
+                        if ((materials[ms].meta0.x & TRAIT_NO_GRAVITY) == 0u && (float((h >> 8u) & 0xFFu) / 255.0) <= (1.0 - materials[ms].phys0.y)) {
+                            uvec2 tmp = c0; c0 = c3; c3 = tmp;
+                        }
+                    }
+                } else {
+                    uint ms = cell_mat_id(c1);
+                    if (ms != 0u && ms < 1023u && cell_phase(c1) == PHASE_POWDER && cell_mat_id(c2) == 0u && cell_mat_id(c0) == 0u) {
+                        if ((materials[ms].meta0.x & TRAIT_NO_GRAVITY) == 0u && (float((h >> 16u) & 0xFFu) / 255.0) <= (1.0 - materials[ms].phys0.y)) {
+                            uvec2 tmp = c1; c1 = c2; c2 = tmp;
+                        }
+                    }
+                }
+            }
+
+            s_tile[lp.y][lp.x]         = c0;
+            s_tile[lp.y][lp.x + 1]     = c1;
+            s_tile[lp.y + 1][lp.x]     = c2;
+            s_tile[lp.y + 1][lp.x + 1] = c3;
+        }
+        barrier();
+    }
+
+    // Write central 32x32 interior back to global grid (with ballistic particle promotion on pass 1)
+    for (int dy = lid.y; dy < 32; dy += 16) {
+        for (int dx = lid.x; dx < 32; dx += 16) {
+            ivec2 wp = tile_origin + ivec2(dx, dy);
+            if (wp.x >= 0 && wp.y >= 0 && wp.x < u_grid_size.x && wp.y < u_grid_size.y) {
+                uvec2 cell = s_tile[dy + 2][dx + 2];
+                if (u_pass_id == 1u) {
+                    try_promote_particle(wp, cell);
+                }
+                imageStore(u_cells_out, wp, uvec4(cell, 0u, 0u));
+            }
+        }
+    }
+}

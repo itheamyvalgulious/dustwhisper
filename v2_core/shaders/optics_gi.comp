@@ -1,0 +1,63 @@
+#version 430 core
+// 1/2x 4-Channel Parallel Typed Optics Propagation (visible, holy, chaos, magic)
+// Runs BEFORE reactions_lds so light-driven reactions consume current-frame light dose.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// #include "_common.comp"
+
+layout(rg32ui,  binding = 0) readonly  uniform uimage2D u_cells;
+layout(rgba16f, binding = 1) readonly  uniform image2D  u_light_in;
+layout(rgba16f, binding = 2) writeonly uniform image2D  u_light_out;
+
+layout(std430, binding = 0) readonly buffer MaterialTableBuf {
+    MaterialEntry materials[1024];
+};
+
+uniform ivec2 u_grid_size;
+uniform int   u_step; // 0 = emitter inject + opacity, >0 = multi-level propagation step
+
+void main() {
+    ivec2 sz = imageSize(u_light_out);
+    ivec2 op = ivec2(gl_GlobalInvocationID.xy);
+    if (op.x >= sz.x || op.y >= sz.y) return;
+
+    ivec2 base = op * 2;
+    vec4 emitted = vec4(0.0);
+    float opacity = 0.0;
+
+    for (int dy = 0; dy < 2; ++dy) {
+        int y = min(u_grid_size.y - 1, base.y + dy);
+        for (int dx = 0; dx < 2; ++dx) {
+            int x = min(u_grid_size.x - 1, base.x + dx);
+            uvec2 c = imageLoad(u_cells, ivec2(x, y)).xy;
+            uint mid = cell_mat_id(c);
+            if (mid == 0u || mid >= 1023u) continue;
+            uint ph = cell_phase(c);
+            if (ph == PHASE_STATIC_SOLID) opacity += 0.22;
+            else if (ph == PHASE_BIO_SOLID) opacity += 0.12;
+            else opacity += 0.05;
+
+            uint tr = materials[mid].meta0.x;
+            if ((tr & TRAIT_EMITS_LIGHT) != 0u) {
+                uint ch = materials[mid].custom_light.x & 3u;
+                float inten = uintBitsToFloat(materials[mid].custom_light.y);
+                emitted[ch] = max(emitted[ch], inten);
+            }
+        }
+    }
+
+    float transmit = clamp(1.0 - opacity, 0.15, 0.94);
+    vec4 cur = imageLoad(u_light_in, op);
+    int stride = max(1, u_step);
+
+    vec4 nb = vec4(0.0);
+    const ivec2 NB[4] = ivec2[4](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 np = clamp(op + NB[i] * stride, ivec2(0), sz - ivec2(1));
+        nb = max(nb, imageLoad(u_light_in, np));
+    }
+
+    vec4 out_light = max(emitted, max(cur * 0.72, nb * transmit));
+    imageStore(u_light_out, op, out_light);
+}
