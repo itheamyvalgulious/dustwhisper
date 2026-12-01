@@ -1,0 +1,150 @@
+// Shared Dustwhisper v2 bit-layout, std430 structs, and helper functions (GLSL 430)
+
+const uint PHASE_STATIC_SOLID = 0u;
+const uint PHASE_POWDER       = 1u;
+const uint PHASE_LIQUID       = 2u;
+const uint PHASE_BIO_SOLID    = 3u;
+
+const uint FLAG_REACTION_LATCHED = 1u << 0u;
+const uint FLAG_BURNING          = 1u << 1u;
+const uint FLAG_HAS_CUSTOM_RULE  = 1u << 2u;
+const uint FLAG_JUST_DEPOSITED   = 1u << 3u;
+
+const uint TRAIT_FLAMMABLE       = 1u << 0u;
+const uint TRAIT_BURNING         = 1u << 1u;
+const uint TRAIT_WET             = 1u << 2u;
+const uint TRAIT_CORROSIVE       = 1u << 3u;
+const uint TRAIT_ACID_PROOF      = 1u << 4u;
+const uint TRAIT_TOXIC           = 1u << 5u;
+const uint TRAIT_ORGANIC         = 1u << 6u;
+const uint TRAIT_EXPLOSIVE       = 1u << 7u;
+const uint TRAIT_CORRUPTED       = 1u << 8u;
+const uint TRAIT_HOLY            = 1u << 9u;
+const uint TRAIT_SOIL_ANCHOR     = 1u << 10u;
+const uint TRAIT_HARD_ANCHOR     = 1u << 11u;
+const uint TRAIT_NO_GRAVITY      = 1u << 12u;
+const uint TRAIT_EMITS_LIGHT     = 1u << 13u;
+const uint TRAIT_EMITS_GAS       = 1u << 14u;
+const uint TRAIT_HAS_CUSTOM_RULE = 1u << 15u;
+const uint TRAIT_ENTITY_PROXY    = 1u << 16u;
+
+const uint TRIG_NEIGHBOR_TRAIT = 1u;
+const uint TRIG_NEIGHBOR_MAT   = 2u;
+const uint TRIG_GAS_SPECIES    = 3u;
+const uint TRIG_LIGHT_CHANNEL  = 4u;
+const uint TRIG_ENV_MOISTURE   = 5u;
+const uint TRIG_SELF_TICK      = 6u;
+
+const uint ACT_TRANSFORM     = 1u;
+const uint ACT_GROW_OR_EMIT  = 2u;
+const uint ACT_INJECT_GAS    = 3u;
+const uint ACT_EMIT_LIGHT    = 4u;
+const uint ACT_THERMAL_PULSE = 5u;
+const uint ACT_SPAWN_FORCE   = 6u;
+
+const int LIQUID_MASS_FULL       = 2048;
+const int LIQUID_MASS_MAX        = 4095;
+const int LIQUID_K_COMP          = 16;
+const int LIQUID_MIN_SPREAD      = 16;
+const int LIQUID_REACT_MIN_MASS  = 512;
+const uint SUPPORT_ANCHOR        = 4095u;
+
+// Exact 96-byte std430 MaterialEntry (6 x 16B)
+struct MaterialEntry {
+    uvec4 meta0;        // (traits_mask, default_phase, viscosity, support_decay)
+    vec4  phys0;        // (density, friction, elasticity, base_integrity)
+    vec4  color_ignite; // (r, g, b, ignite_temp)
+    vec4  temps;        // (melt_temp, boil_temp, freeze_temp, emit_gas_rate)
+    uvec4 transitions;  // (melt_mat, freeze_mat, boil_gas, emit_gas_id)
+    uvec4 custom_light; // (emit_light_ch, floatBitsToUint(emit_light_intensity), rule_offset, rule_count)
+};
+
+// Exact 64-byte std430 CustomRuleEntry (4 x 16B)
+struct CustomRuleEntry {
+    uvec4 trig_u; // (trigger_kind, match_mask_or_id, cooldown_ticks, flags)
+    vec4  trig_f; // (threshold, temp_min, temp_max, probability)
+    uvec4 act_u;  // (action_kind, target_id, pattern_or_mode, energy_cost)
+    vec4  act_f;  // (param_a, param_b, consume_ratio, speed)
+};
+
+// Exact 32-byte std430 ActiveParticle (2 x 16B)
+struct ActiveParticle {
+    vec2  pos;
+    vec2  vel;
+    uvec2 cell_payload;
+    uint  flags;
+    uint  ttl;
+};
+
+// Exact 32-byte std430 ForceSource (2 x 16B)
+struct ForceSource {
+    vec2  pos;
+    float radius;
+    float strength;
+    uint  mode;
+    uint  ttl;
+    uint  pad0;
+    uint  pad1;
+};
+
+uint cell_mat_id(uvec2 c)    { return c.x & 0x3FFu; }
+uint cell_phase(uvec2 c)     { return (c.x >> 10u) & 0x3u; }
+uint cell_integrity(uvec2 c) { return (c.x >> 12u) & 0xFFu; }
+uint cell_temp_q(uvec2 c)    { return (c.x >> 20u) & 0xFFu; }
+uint cell_flags(uvec2 c)     { return (c.x >> 28u) & 0xFu; }
+
+uint cell_core(uvec2 c)      { return c.y & 0xFFFu; }
+uint cell_aux_life(uvec2 c)  { return (c.y >> 12u) & 0xFFu; }
+uint cell_seed(uvec2 c)      { return (c.y >> 20u) & 0xFFu; }
+uint cell_dir_meta(uvec2 c)  { return (c.y >> 28u) & 0xFu; }
+
+float decode_temp_c(uint tq) { return -60.0 + float(tq) * 6.0; }
+uint  encode_temp_c(float tc) { return uint(clamp(round((tc + 60.0) / 6.0), 0.0, 255.0)); }
+
+uint pack_cell_x(uint mid, uint ph, uint integ, uint tq, uint fl) {
+    return (mid & 0x3FFu)
+         | ((ph & 0x3u) << 10u)
+         | ((integ & 0xFFu) << 12u)
+         | ((tq & 0xFFu) << 20u)
+         | ((fl & 0xFu) << 28u);
+}
+
+uint pack_cell_y(uint core, uint aux, uint seed, uint dmeta) {
+    return (core & 0xFFFu)
+         | ((aux & 0xFFu) << 12u)
+         | ((seed & 0xFFu) << 20u)
+         | ((dmeta & 0xFu) << 28u);
+}
+
+uint pack_powder_vel(uint sleep_t, int vx, int vy) {
+    uint s = min(sleep_t, 15u);
+    uint vxe = uint(clamp(vx + 7, 0, 14));
+    uint vye = uint(clamp(vy + 7, 0, 14));
+    return (s & 0xFu) | ((vxe & 0xFu) << 4u) | ((vye & 0xFu) << 8u);
+}
+
+ivec2 unpack_powder_vel(uint core) {
+    int vx = int((core >> 4u) & 0xFu) - 7;
+    int vy = int((core >> 8u) & 0xFu) - 7;
+    return ivec2(vx, vy);
+}
+
+uint hash_u32(ivec2 p, uint frame_id, uint step_id) {
+    uint h = (uint(p.x) * 73856093u)
+           ^ (uint(p.y) * 19349663u)
+           ^ (frame_id * 83492791u)
+           ^ (step_id * 2654435761u);
+    h ^= h >> 16u;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15u;
+    return h;
+}
+
+const uint GROW_UP            = 0u;
+const uint GROW_DOWN          = 1u;
+const uint GROW_BRANCH_UP     = 2u;
+const uint GROW_DOWN_BRANCH   = 3u;
+const uint GROW_TOWARD_LIGHT  = 4u;
+const uint GROW_HANG_DOWN     = 5u;
+const uint GROW_CREEP_SURFACE = 6u;
+const uint GROW_RADIAL        = 7u;

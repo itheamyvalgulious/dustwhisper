@@ -21,9 +21,10 @@ dev = [
 
 [project.scripts]
 enginedemo = "oracle_game.enginedemo:main"
+v2demo = "v2_core.demo:main"
 
 [tool.setuptools.packages.find]
-include = ["oracle_game*"]
+include = ["oracle_game*", "v2_core*"]
 
 [tool.ruff]
 target-version = "py312"
@@ -33,7 +34,7 @@ line-length = 100
 select = ["F", "I"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["oracle_game"]
+known-first-party = ["oracle_game", "v2_core"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

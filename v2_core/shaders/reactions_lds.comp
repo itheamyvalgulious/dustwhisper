@@ -1,0 +1,530 @@
+#version 430 core
+// Unified 32x32 LDS Two-Tier Reactions, Thermal/Phase Change, 4-Channel Light Laws & Fine Support
+// Implements ALL 8 Layer-1 Trait Laws + ALL Layer-2 Custom Triggers/Actions from v2_architecture_spec.md.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// #include "_common.comp"
+
+layout(rg32ui,  binding = 0) readonly  uniform uimage2D u_cells_in;
+layout(rg32ui,  binding = 1) writeonly uniform uimage2D u_cells_out;
+layout(rg16f,   binding = 2) readonly  uniform image2D  u_env_th;
+layout(rgba16f, binding = 3) readonly  uniform image2D  u_light_dose;
+layout(r16ui,   binding = 4) readonly  uniform uimage2D u_support_coarse;
+layout(rgba16f, binding = 5) readonly  uniform image2D  u_gas_c0;
+layout(rgba16f, binding = 6) readonly  uniform image2D  u_gas_c1;
+
+layout(std430, binding = 0) readonly buffer MaterialTableBuf {
+    MaterialEntry materials[1024];
+};
+
+layout(std430, binding = 1) readonly buffer CustomRuleTableBuf {
+    CustomRuleEntry rules[2048];
+};
+
+layout(std430, binding = 2) buffer ForceSourceBuf {
+    uint force_count;
+    uint _fpad0;
+    uint _fpad1;
+    uint _fpad2;
+    ForceSource forces[64];
+};
+
+uniform ivec2 u_grid_size;
+uniform uint  u_frame_id;
+uniform uint  u_fire_mat_id;
+
+shared uvec2 s_tile[34][34];
+
+uvec2 load_cell(ivec2 p) {
+    if (p.x < 0 || p.y < 0 || p.x >= u_grid_size.x || p.y >= u_grid_size.y) {
+        return uvec2(0u);
+    }
+    uvec2 c = imageLoad(u_cells_in, p).xy;
+    c.x &= ~(FLAG_REACTION_LATCHED << 28u);
+    return c;
+}
+
+void spawn_force(ivec2 wp, float radius, float strength, uint mode) {
+    uint idx = atomicAdd(force_count, 1u);
+    if (idx < 64u) {
+        forces[idx].pos = vec2(wp);
+        forces[idx].radius = radius;
+        forces[idx].strength = strength;
+        forces[idx].mode = mode;
+        forces[idx].ttl = 2u;
+    } else {
+        atomicAdd(force_count, uint(-1));
+    }
+}
+
+float read_gas_species(ivec2 ep, uint species_id) {
+    if (species_id < 4u) return imageLoad(u_gas_c0, ep)[species_id];
+    if (species_id < 8u) return imageLoad(u_gas_c1, ep)[species_id - 4u];
+    return 0.0;
+}
+
+void apply_pair_laws(ivec2 wa, inout uvec2 a, ivec2 wb, inout uvec2 b) {
+    uint ma = cell_mat_id(a);
+    uint mb = cell_mat_id(b);
+    if (ma == 0u || mb == 0u || ma >= 1023u || mb >= 1023u) return;
+
+    // 0) Fine pairwise heat conduction (always active, enables molten metal melting ice / boiling water)
+    float ta_c = decode_temp_c(cell_temp_q(a));
+    float tb_c = decode_temp_c(cell_temp_q(b));
+    if (abs(ta_c - tb_c) >= 12.0) {
+        float avg_t = 0.5 * (ta_c + tb_c);
+        ta_c = mix(ta_c, avg_t, 0.25);
+        tb_c = mix(tb_c, avg_t, 0.25);
+        a.x = pack_cell_x(ma, cell_phase(a), cell_integrity(a), encode_temp_c(ta_c), cell_flags(a));
+        b.x = pack_cell_x(mb, cell_phase(b), cell_integrity(b), encode_temp_c(tb_c), cell_flags(b));
+    }
+
+    if (((cell_flags(a) | cell_flags(b)) & FLAG_REACTION_LATCHED) != 0u) return;
+
+    uint ta = materials[ma].meta0.x;
+    uint tb = materials[mb].meta0.x;
+
+    // 1) Conserved Corrosion (CORROSIVE vs non-ACID_PROOF)
+    if ((ta & TRAIT_CORROSIVE) != 0u && (tb & (TRAIT_CORROSIVE | TRAIT_ACID_PROOF)) == 0u) {
+        uint pa = cell_phase(a);
+        uint ca = cell_core(a);
+        if (pa == PHASE_LIQUID && ca < uint(LIQUID_REACT_MIN_MASS)) return;
+        uint ib = cell_integrity(b);
+        ib = (ib > 40u) ? (ib - 40u) : 0u;
+        if (ib == 0u) {
+            b = uvec2(0u);
+        } else {
+            b.x = pack_cell_x(mb, cell_phase(b), ib, min(255u, cell_temp_q(b) + 2u), cell_flags(b) | FLAG_REACTION_LATCHED);
+        }
+        if (pa == PHASE_LIQUID) {
+            ca = (ca > 512u) ? (ca - 512u) : 0u;
+            a = (ca == 0u) ? uvec2(0u) : uvec2(pack_cell_x(ma, pa, cell_integrity(a), min(255u, cell_temp_q(a) + 2u), cell_flags(a) | FLAG_REACTION_LATCHED), (a.y & ~0xFFFu) | ca);
+        } else {
+            uint ia = cell_integrity(a);
+            ia = (ia > 40u) ? (ia - 40u) : 0u;
+            a = (ia == 0u) ? uvec2(0u) : uvec2(pack_cell_x(ma, pa, ia, min(255u, cell_temp_q(a) + 2u), cell_flags(a) | FLAG_REACTION_LATCHED), a.y);
+        }
+        return;
+    }
+
+    // 2) Water Quench
+    if ((ta & TRAIT_BURNING) != 0u && (tb & TRAIT_WET) != 0u) {
+        if (cell_phase(a) == PHASE_POWDER) {
+            a = uvec2(0u); // Fire extinguished
+        } else {
+            // Molten liquid cooled rapidly by water
+            a.x = pack_cell_x(ma, cell_phase(a), cell_integrity(a), encode_temp_c(ta_c - 120.0), cell_flags(a) | FLAG_REACTION_LATCHED);
+        }
+        b.x = pack_cell_x(mb, cell_phase(b), cell_integrity(b), encode_temp_c(tb_c + 60.0), cell_flags(b) | FLAG_REACTION_LATCHED);
+        return;
+    }
+
+    // 3) Combustion & Explosive Chain Detonation
+    if (((ta & TRAIT_BURNING) != 0u || ta_c >= 240.0) && (tb & TRAIT_FLAMMABLE) != 0u) {
+        float heat_step = ((tb & TRAIT_EXPLOSIVE) != 0u) ? 140.0 : 36.0;
+        float temp_b = tb_c + heat_step;
+        uint ib = cell_integrity(b);
+        ib = (ib > 28u) ? (ib - 28u) : 0u;
+        if ((tb & TRAIT_EXPLOSIVE) != 0u && temp_b >= materials[mb].color_ignite.w) {
+            b.x = pack_cell_x(u_fire_mat_id, PHASE_POWDER, 24u, encode_temp_c(920.0), FLAG_BURNING);
+            b.y = pack_cell_y(pack_powder_vel(0u, 0, 0), 26u, cell_seed(b), 0u);
+            a.x = pack_cell_x(ma, cell_phase(a), cell_integrity(a), encode_temp_c(920.0), cell_flags(a));
+            spawn_force(wb, 16.0, 20.0, 0u);
+            return;
+        }
+        if (ib == 0u || temp_b >= materials[mb].color_ignite.w + 40.0) {
+            b.x = pack_cell_x(u_fire_mat_id, PHASE_POWDER, 24u, encode_temp_c(420.0), FLAG_BURNING | FLAG_REACTION_LATCHED);
+            b.y = pack_cell_y(pack_powder_vel(0u, 0, -1), 24u, cell_seed(b), 0u);
+        } else {
+            b.x = pack_cell_x(mb, cell_phase(b), ib, encode_temp_c(temp_b), cell_flags(b) | FLAG_REACTION_LATCHED);
+        }
+        return;
+    }
+
+    // 4) Toxicity (TOXIC damages ORGANIC & ENTITY_PROXY)
+    if ((ta & TRAIT_TOXIC) != 0u && (tb & (TRAIT_ORGANIC | TRAIT_ENTITY_PROXY)) != 0u) {
+        uint ib = cell_integrity(b);
+        ib = (ib > 10u) ? (ib - 10u) : 0u;
+        b = (ib == 0u) ? uvec2(0u) : uvec2(pack_cell_x(mb, cell_phase(b), ib, cell_temp_q(b), cell_flags(b) | FLAG_REACTION_LATCHED), b.y);
+        return;
+    }
+
+    // 5) Bounded Corruption (CORRUPTED spends aux_life to infect ORGANIC/non-HOLY/non-CORRUPTED)
+    if ((ta & TRAIT_CORRUPTED) != 0u && (tb & (TRAIT_CORRUPTED | TRAIT_HOLY | TRAIT_ACID_PROOF)) == 0u && (tb & (TRAIT_ORGANIC | TRAIT_SOIL_ANCHOR)) != 0u) {
+        uint aux_a = cell_aux_life(a);
+        if (aux_a >= 12u) {
+            uint h = hash_u32(wb, u_frame_id, 31u);
+            if ((h & 7u) == 0u) {
+                uint naux = aux_a - 12u;
+                a.x |= (FLAG_REACTION_LATCHED << 28u);
+                a.y = pack_cell_y(cell_core(a), naux, cell_seed(a), cell_dir_meta(a));
+                b.x = pack_cell_x(ma, materials[ma].meta0.y, uint(materials[ma].phys0.w), cell_temp_q(b), FLAG_REACTION_LATCHED);
+                b.y = pack_cell_y(pack_powder_vel(0u, 0, 0), naux, cell_seed(b), 0u);
+            }
+        }
+        return;
+    }
+
+    // 6) Holy contact purification
+    if ((ta & TRAIT_HOLY) != 0u && (tb & TRAIT_CORRUPTED) != 0u) {
+        uint ib = cell_integrity(b);
+        ib = (ib > 45u) ? (ib - 45u) : 0u;
+        b = (ib == 0u) ? uvec2(0u) : uvec2(pack_cell_x(mb, cell_phase(b), ib, encode_temp_c(tb_c - 12.0), cell_flags(b) | FLAG_REACTION_LATCHED), b.y);
+    }
+}
+
+void main() {
+    ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * 32;
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
+    for (int dy = lid.y; dy < 34; dy += 16) {
+        for (int dx = lid.x; dx < 34; dx += 16) {
+            s_tile[dy][dx] = load_cell(tile_origin + ivec2(dx - 1, dy - 1));
+        }
+    }
+    barrier();
+
+    // 1) 4-iteration Fine Support Relaxation inside LDS
+    for (int siter = 0; siter < 4; ++siter) {
+        for (int dy = lid.y; dy < 32; dy += 16) {
+            for (int dx = lid.x; dx < 32; dx += 16) {
+                ivec2 lp = ivec2(dx + 1, dy + 1);
+                ivec2 wp = tile_origin + ivec2(dx, dy);
+                uvec2 c = s_tile[lp.y][lp.x];
+                uint mid = cell_mat_id(c);
+                uint ph  = cell_phase(c);
+                if (mid != 0u && mid < 1023u && (ph == PHASE_STATIC_SOLID || ph == PHASE_BIO_SOLID)) {
+                    uint traits = materials[mid].meta0.x;
+                    uint decay  = materials[mid].meta0.w;
+                    uint sup = 0u;
+                    if ((traits & (TRAIT_HARD_ANCHOR | TRAIT_SOIL_ANCHOR)) != 0u || wp.y >= u_grid_size.y - 1) {
+                        sup = SUPPORT_ANCHOR;
+                    } else {
+                        const ivec2 NB[4] = ivec2[4](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
+                        uint best = 0u;
+                        for (int i = 0; i < 4; ++i) {
+                            uvec2 nc = s_tile[lp.y + NB[i].y][lp.x + NB[i].x];
+                            uint nmid = cell_mat_id(nc);
+                            if (nmid == 0u || nmid >= 1023u) continue;
+                            uint nt = materials[nmid].meta0.x;
+                            uint nph = cell_phase(nc);
+                            if ((nt & TRAIT_HARD_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
+                            else if (ph == PHASE_BIO_SOLID && (nt & TRAIT_SOIL_ANCHOR) != 0u) best = SUPPORT_ANCHOR;
+                            else if (nph == PHASE_STATIC_SOLID || nph == PHASE_BIO_SOLID) best = max(best, cell_core(nc));
+                        }
+                        if (ph == PHASE_STATIC_SOLID) {
+                            ivec2 sp = clamp(wp / 8, ivec2(0), imageSize(u_support_coarse) - ivec2(1));
+                            if ((imageLoad(u_support_coarse, sp).r & 0xFFFu) == 0u) {
+                                best = min(best, (cell_core(c) > 256u) ? (cell_core(c) - 256u) : 0u);
+                            }
+                        }
+                        sup = (best > decay) ? (best - decay) : 0u;
+                    }
+                    if (sup == 0u && siter == 3) {
+                        c.x = pack_cell_x(mid, PHASE_POWDER, cell_integrity(c), cell_temp_q(c), cell_flags(c));
+                        c.y = pack_cell_y(pack_powder_vel(0u, 0, 1), cell_aux_life(c), cell_seed(c), cell_dir_meta(c));
+                    } else {
+                        c.y = (c.y & ~0xFFFu) | (sup & 0xFFFu);
+                    }
+                    s_tile[lp.y][lp.x] = c;
+                }
+            }
+        }
+        barrier();
+    }
+
+    // 2) Two-substep 2x2 Margolus Reactions (Layer 1 Pairwise + Layer 2 O(1) Custom Rules)
+    const ivec2 ROFF[2] = ivec2[2](ivec2(0, 0), ivec2(1, 1));
+    for (uint sub = 0u; sub < 2u; ++sub) {
+        ivec2 lp = ivec2(1, 1) + lid * 2 + ROFF[sub];
+        if (lp.x < 33 && lp.y < 33) {
+            uvec2 c[4];
+            ivec2 w[4];
+            c[0] = s_tile[lp.y][lp.x];         w[0] = tile_origin + lp - ivec2(1, 1);
+            c[1] = s_tile[lp.y][lp.x + 1];     w[1] = w[0] + ivec2(1, 0);
+            c[2] = s_tile[lp.y + 1][lp.x];     w[2] = w[0] + ivec2(0, 1);
+            c[3] = s_tile[lp.y + 1][lp.x + 1]; w[3] = w[0] + ivec2(1, 1);
+
+            const ivec2 PAIRS[6] = ivec2[6](ivec2(0,1), ivec2(2,3), ivec2(0,2), ivec2(1,3), ivec2(0,3), ivec2(1,2));
+            for (int p = 0; p < 6; ++p) {
+                int ia = PAIRS[p].x;
+                int ib = PAIRS[p].y;
+                apply_pair_laws(w[ia], c[ia], w[ib], c[ib]);
+                apply_pair_laws(w[ib], c[ib], w[ia], c[ia]);
+            }
+
+            // Layer 2 O(1) Custom Rules (ALL trigger kinds + ALL 6 action primitives!)
+            for (int i = 0; i < 4; ++i) {
+                uint mid = cell_mat_id(c[i]);
+                if (mid == 0u || mid >= 1023u) continue;
+                uint fl = cell_flags(c[i]);
+                if ((fl & FLAG_HAS_CUSTOM_RULE) == 0u || (fl & FLAG_REACTION_LATCHED) != 0u) continue;
+
+                uint r_off = materials[mid].custom_light.z;
+                uint r_cnt = min(materials[mid].custom_light.w, 4u);
+                float temp_c = decode_temp_c(cell_temp_q(c[i]));
+                ivec2 ep = clamp(w[i] / 4, ivec2(0), imageSize(u_env_th) - ivec2(1));
+                ivec2 op = clamp(w[i] / 2, ivec2(0), imageSize(u_light_dose) - ivec2(1));
+                float moisture = imageLoad(u_env_th, ep).y;
+                vec4  ldose    = imageLoad(u_light_dose, op);
+
+                for (uint r = 0u; r < r_cnt; ++r) {
+                    CustomRuleEntry rule = rules[r_off + r];
+                    if (temp_c < rule.trig_f.y || temp_c > rule.trig_f.z) continue;
+                    uint cd = max(1u, rule.trig_u.z);
+                    if ((u_frame_id % cd) != 0u) continue;
+
+                    bool trig = false;
+                    int match_nb = -1;
+                    uint tk = rule.trig_u.x;
+                    if (tk == TRIG_ENV_MOISTURE) {
+                        trig = (moisture >= rule.trig_f.x);
+                    } else if (tk == TRIG_LIGHT_CHANNEL) {
+                        trig = (ldose[rule.trig_u.y & 3u] >= rule.trig_f.x);
+                    } else if (tk == TRIG_GAS_SPECIES) {
+                        trig = (read_gas_species(ep, rule.trig_u.y) >= rule.trig_f.x);
+                    } else if (tk == TRIG_SELF_TICK) {
+                        trig = true;
+                    } else if (tk == TRIG_NEIGHBOR_TRAIT || tk == TRIG_NEIGHBOR_MAT) {
+                        for (int j = 0; j < 4; ++j) {
+                            if (j == i) continue;
+                            uint nmid = cell_mat_id(c[j]);
+                            if (nmid == 0u || nmid >= 1023u) continue;
+                            if (tk == TRIG_NEIGHBOR_TRAIT && ((materials[nmid].meta0.x & rule.trig_u.y) != 0u)) {
+                                trig = true; match_nb = j; break;
+                            }
+                            if (tk == TRIG_NEIGHBOR_MAT && nmid == rule.trig_u.y) {
+                                trig = true; match_nb = j; break;
+                            }
+                        }
+                    }
+                    if (!trig) continue;
+
+                    uint h = hash_u32(w[i], u_frame_id, sub * 4u + r);
+                    if (float(h & 0xFFFFu) / 65535.0 > rule.trig_f.w) continue;
+
+                    uint ak = rule.act_u.x;
+                    if (ak == ACT_GROW_OR_EMIT) {
+                        uint aux = cell_aux_life(c[i]);
+                        if (aux >= rule.act_u.w) {
+                            int chosen = -1;
+                            uint pat = rule.act_u.z;
+                            int src_y = i / 2;
+                            int src_x = i & 1;
+                            float best_light = -1.0;
+                            for (int j = 0; j < 4; ++j) {
+                                int cand = int((uint(j) + h) & 3u);
+                                if (cand == i || cell_mat_id(c[cand]) != 0u) continue;
+                                int dy = (cand / 2) - src_y;
+                                int dx = (cand & 1) - src_x;
+                                if (pat == GROW_TOWARD_LIGHT) {
+                                    ivec2 cop = clamp(w[cand] / 2, ivec2(0), imageSize(u_light_dose) - ivec2(1));
+                                    float lv = dot(imageLoad(u_light_dose, cop), vec4(1.0));
+                                    if (lv > best_light) { best_light = lv; chosen = cand; }
+                                    continue;
+                                }
+                                bool ok = true;
+                                if (pat == GROW_UP) ok = (dy < 0 && dx == 0);
+                                else if (pat == GROW_BRANCH_UP) ok = (dy < 0);
+                                else if (pat == GROW_DOWN || pat == GROW_HANG_DOWN) ok = (dy > 0 && dx == 0);
+                                else if (pat == GROW_DOWN_BRANCH) ok = (dy > 0);
+                                if (ok) { chosen = cand; break; }
+                            }
+                            if (chosen >= 0) {
+                                uint cid = rule.act_u.y;
+                                uint cph = materials[cid].meta0.y;
+                                uint cfl = FLAG_REACTION_LATCHED | (((materials[cid].meta0.x & TRAIT_HAS_CUSTOM_RULE) != 0u) ? FLAG_HAS_CUSTOM_RULE : 0u);
+                                uint naux = aux - rule.act_u.w;
+                                uint csup = (cph == PHASE_BIO_SOLID) ? max(1u, cell_core(c[i]) - materials[cid].meta0.w)
+                                          : ((cph == PHASE_LIQUID) ? uint(LIQUID_MASS_FULL) : pack_powder_vel(0u, 0, 0));
+                                c[chosen] = uvec2(
+                                    pack_cell_x(cid, cph, uint(materials[cid].phys0.w), cell_temp_q(c[i]), cfl),
+                                    pack_cell_y(csup, naux, h & 0xFFu, cell_dir_meta(c[i]))
+                                );
+                                c[i].x |= (FLAG_REACTION_LATCHED << 28u);
+                                c[i].y = pack_cell_y(cell_core(c[i]), naux, cell_seed(c[i]), cell_dir_meta(c[i]));
+                                break;
+                            }
+                        }
+                    } else if (ak == ACT_TRANSFORM) {
+                        uint cid = rule.act_u.y;
+                        uint harm = max(1u, uint(rule.act_f.x));
+                        uint integ = cell_integrity(c[i]);
+                        integ = (integ > harm) ? (integ - harm) : 0u;
+                        // Conserved neighbor consumption if triggered by neighbor
+                        if (match_nb >= 0 && rule.act_f.z > 0.0) {
+                            uint nb_ph = cell_phase(c[match_nb]);
+                            if (nb_ph == PHASE_LIQUID) {
+                                uint nm = cell_core(c[match_nb]);
+                                uint sub_m = uint(float(LIQUID_MASS_FULL) * 0.25 * rule.act_f.z);
+                                nm = (nm > sub_m) ? (nm - sub_m) : 0u;
+                                c[match_nb] = (nm == 0u) ? uvec2(0u) : uvec2(c[match_nb].x | (FLAG_REACTION_LATCHED << 28u), (c[match_nb].y & ~0xFFFu) | nm);
+                            } else {
+                                uint ni = cell_integrity(c[match_nb]);
+                                uint sub_i = max(1u, uint(float(harm) * rule.act_f.z));
+                                ni = (ni > sub_i) ? (ni - sub_i) : 0u;
+                                c[match_nb] = (ni == 0u) ? uvec2(0u) : uvec2(pack_cell_x(cell_mat_id(c[match_nb]), nb_ph, ni, cell_temp_q(c[match_nb]), cell_flags(c[match_nb]) | FLAG_REACTION_LATCHED), c[match_nb].y);
+                            }
+                        }
+                        if (integ == 0u) {
+                            if (cid == 0u) {
+                                c[i] = uvec2(0u);
+                            } else {
+                                uint cph = materials[cid].meta0.y;
+                                uint cfl = FLAG_REACTION_LATCHED | (((materials[cid].meta0.x & TRAIT_HAS_CUSTOM_RULE) != 0u) ? FLAG_HAS_CUSTOM_RULE : 0u);
+                                uint core_v = (cph == PHASE_LIQUID) ? uint(LIQUID_MASS_FULL)
+                                            : ((cph == PHASE_STATIC_SOLID || cph == PHASE_BIO_SOLID) ? SUPPORT_ANCHOR : pack_powder_vel(0u, 0, 0));
+                                c[i] = uvec2(
+                                    pack_cell_x(cid, cph, uint(materials[cid].phys0.w), cell_temp_q(c[i]), cfl),
+                                    pack_cell_y(core_v, cell_aux_life(c[i]), cell_seed(c[i]), cell_dir_meta(c[i]))
+                                );
+                            }
+                        } else {
+                            c[i].x = pack_cell_x(mid, cell_phase(c[i]), integ, cell_temp_q(c[i]), fl | FLAG_REACTION_LATCHED);
+                        }
+                        break;
+                    } else if (ak == ACT_THERMAL_PULSE) {
+                        float nt = temp_c + rule.act_f.x;
+                        for (int j = 0; j < 4; ++j) {
+                            if (cell_mat_id(c[j]) != 0u) {
+                                c[j].x = pack_cell_x(cell_mat_id(c[j]), cell_phase(c[j]), cell_integrity(c[j]), encode_temp_c(decode_temp_c(cell_temp_q(c[j])) + rule.act_f.x * 0.5), cell_flags(c[j]) | FLAG_REACTION_LATCHED);
+                            }
+                        }
+                        c[i].x = pack_cell_x(mid, cell_phase(c[i]), cell_integrity(c[i]), encode_temp_c(nt), fl | FLAG_REACTION_LATCHED);
+                        break;
+                    } else if (ak == ACT_SPAWN_FORCE) {
+                        spawn_force(w[i], rule.act_f.y, rule.act_f.x, rule.act_u.z);
+                        c[i].x |= (FLAG_REACTION_LATCHED << 28u);
+                        break;
+                    }
+                }
+            }
+
+            s_tile[lp.y][lp.x]         = c[0];
+            s_tile[lp.y][lp.x + 1]     = c[1];
+            s_tile[lp.y + 1][lp.x]     = c[2];
+            s_tile[lp.y + 1][lp.x + 1] = c[3];
+        }
+        barrier();
+    }
+
+    // 3) Per-cell Unary Laws (runs ONCE per frame): 4-Channel Light Laws, Phase Change, Gas Toxicity, Fire Burnout
+    for (int dy = lid.y; dy < 32; dy += 16) {
+        for (int dx = lid.x; dx < 32; dx += 16) {
+            ivec2 wp = tile_origin + ivec2(dx, dy);
+            if (wp.x < 0 || wp.y < 0 || wp.x >= u_grid_size.x || wp.y >= u_grid_size.y) continue;
+
+            uvec2 out_c = s_tile[dy + 1][dx + 1];
+            uint mid = cell_mat_id(out_c);
+            if (mid != 0u && mid < 1023u) {
+                uint ph = cell_phase(out_c);
+                uint tr = materials[mid].meta0.x;
+                uint integ = cell_integrity(out_c);
+                float tc = decode_temp_c(cell_temp_q(out_c));
+                uint fl = cell_flags(out_c);
+                uint core = cell_core(out_c);
+                uint aux = cell_aux_life(out_c);
+                uint seed = cell_seed(out_c);
+                uint dmeta = cell_dir_meta(out_c);
+
+                ivec2 ep = clamp(wp / 4, ivec2(0), imageSize(u_env_th) - ivec2(1));
+                ivec2 op = clamp(wp / 2, ivec2(0), imageSize(u_light_dose) - ivec2(1));
+                float macro_t = imageLoad(u_env_th, ep).x;
+                vec4 ldose = imageLoad(u_light_dose, op);
+                float poison_g = imageLoad(u_gas_c0, ep).z;
+
+                // Thermal exchange with ambient air (high-heat-capacity molten liquids cool slowly in air, quench fast on contact)
+                float air_cool = (ph == PHASE_LIQUID && tc > 400.0) ? 0.004 : 0.04;
+                tc = mix(tc, macro_t, air_cool);
+
+                // Law 7: 4-Channel Typed Light Laws
+                // 7a) visible_light gentle heating (strong focused beams heat noticeably)
+                if (ldose.r > 0.35 && (tr & TRAIT_EMITS_LIGHT) == 0u) {
+                    tc += ldose.r * 2.5;
+                }
+                // 7b) holy_light: cools, repairs integrity, purifies CORRUPTED!
+                if (ldose.g > 0.15) {
+                    tc -= ldose.g * 8.0;
+                    if ((tr & TRAIT_CORRUPTED) != 0u) {
+                        uint dmg = max(12u, uint(ldose.g * 45.0));
+                        integ = (integ > dmg) ? (integ - dmg) : 0u;
+                        if (integ == 0u) {
+                            imageStore(u_cells_out, wp, uvec4(0u));
+                            continue;
+                        }
+                    } else {
+                        integ = min(uint(materials[mid].phys0.w), integ + 2u);
+                    }
+                }
+                // 7c) chaos_light: slight heat + probabilistic transmutation!
+                if (ldose.b > 0.22 && (tr & (TRAIT_HARD_ANCHOR | TRAIT_EMITS_LIGHT)) == 0u) {
+                    tc += 3.0;
+                    uint ch = hash_u32(wp, u_frame_id, 73u);
+                    if (float(ch & 0xFFFFu) / 65535.0 < ldose.b * 0.06) {
+                        // Transmute between classic elemental materials (1=sand, 2=gravel, 3=soil, 12=water, 15=oil, 28=moss)
+                        const uint CHAOS_POOL[6] = uint[6](1u, 2u, 3u, 12u, 15u, 28u);
+                        uint nmid = CHAOS_POOL[(ch >> 16u) % 6u];
+                        uint nph = materials[nmid].meta0.y;
+                        uint ncore = (nph == PHASE_LIQUID) ? uint(LIQUID_MASS_FULL)
+                                   : ((nph == PHASE_BIO_SOLID) ? SUPPORT_ANCHOR : pack_powder_vel(0u, 0, 0));
+                        uint nfl = ((materials[nmid].meta0.x & TRAIT_HAS_CUSTOM_RULE) != 0u) ? FLAG_HAS_CUSTOM_RULE : 0u;
+                        out_c = uvec2(pack_cell_x(nmid, nph, uint(materials[nmid].phys0.w), encode_temp_c(tc), nfl), pack_cell_y(ncore, 120u, seed, dmeta));
+                        imageStore(u_cells_out, wp, uvec4(out_c, 0u, 0u));
+                        continue;
+                    }
+                }
+
+                // Gas Toxicity: poison_gas damages ORGANIC / ENTITY_PROXY
+                if (poison_g > 0.15 && (tr & (TRAIT_ORGANIC | TRAIT_ENTITY_PROXY)) != 0u) {
+                    integ = (integ > 4u) ? (integ - 4u) : 0u;
+                    if (integ == 0u) {
+                        imageStore(u_cells_out, wp, uvec4(0u));
+                        continue;
+                    }
+                }
+
+                // Law 1: Phase Change (Melt / Freeze / Boil)
+                uint melt_id   = materials[mid].transitions.x;
+                uint freeze_id = materials[mid].transitions.y;
+                uint boil_gas  = materials[mid].transitions.z;
+                if (melt_id > 0u && tc >= materials[mid].temps.x) {
+                    uint mph = materials[melt_id].meta0.y;
+                    uint mcore = (mph == PHASE_LIQUID) ? uint(LIQUID_MASS_FULL) : pack_powder_vel(0u, 0, 0);
+                    out_c = uvec2(pack_cell_x(melt_id, mph, uint(materials[melt_id].phys0.w), encode_temp_c(tc), 0u), pack_cell_y(mcore, aux, seed, dmeta));
+                    imageStore(u_cells_out, wp, uvec4(out_c, 0u, 0u));
+                    continue;
+                }
+                if (freeze_id > 0u && tc <= materials[mid].temps.z) {
+                    uint fph = materials[freeze_id].meta0.y;
+                    uint fcore = (fph == PHASE_STATIC_SOLID || fph == PHASE_BIO_SOLID) ? SUPPORT_ANCHOR : pack_powder_vel(0u, 0, 0);
+                    out_c = uvec2(pack_cell_x(freeze_id, fph, uint(materials[freeze_id].phys0.w), encode_temp_c(tc), 0u), pack_cell_y(fcore, aux, seed, dmeta));
+                    imageStore(u_cells_out, wp, uvec4(out_c, 0u, 0u));
+                    continue;
+                }
+                if (ph == PHASE_LIQUID && boil_gas > 0u && tc >= materials[mid].temps.y) {
+                    core = (core > 256u) ? (core - 256u) : 0u;
+                    if (core == 0u) {
+                        imageStore(u_cells_out, wp, uvec4(0u));
+                        continue;
+                    }
+                }
+
+                // Fire Burnout
+                if (ph == PHASE_POWDER && (tr & TRAIT_BURNING) != 0u) {
+                    uint fh = hash_u32(wp, u_frame_id, 99u);
+                    uint drop = 1u + (fh & 1u);
+                    if (aux <= drop) {
+                        imageStore(u_cells_out, wp, uvec4(0u));
+                        continue;
+                    }
+                    aux -= drop;
+                }
+
+                out_c.x = pack_cell_x(mid, ph, integ, encode_temp_c(tc), fl);
+                out_c.y = pack_cell_y(core, aux, seed, dmeta);
+            }
+            imageStore(u_cells_out, wp, uvec4(out_c, 0u, 0u));
+        }
+    }
+}

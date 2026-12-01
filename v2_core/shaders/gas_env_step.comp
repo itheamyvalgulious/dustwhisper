@@ -1,0 +1,187 @@
+#version 430 core
+// 1/4x Coarse Shared Wind/Gas, Semi-Lagrangian Advection, ForceSource Coupling & Macro Temp/Moisture
+// Preserves p = T * sum(k_i * c_i), non-negative concentrations, and gas-gas ignition.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// #include "_common.comp"
+
+layout(rg32ui,  binding = 0) readonly  uniform uimage2D u_cells;
+layout(rgba16f, binding = 1) readonly  uniform image2D  u_gas_c0_in;  // (air, water, poison, oil)
+layout(rgba16f, binding = 2) writeonly uniform image2D  u_gas_c0_out;
+layout(rgba16f, binding = 3) readonly  uniform image2D  u_gas_c1_in;  // (fire_smoke, pollution, magic_mist, rsv)
+layout(rgba16f, binding = 4) writeonly uniform image2D  u_gas_c1_out;
+layout(rg16f,   binding = 5) readonly  uniform image2D  u_env_th_in;  // (macro_temp, moisture)
+layout(rg16f,   binding = 6) writeonly uniform image2D  u_env_th_out;
+layout(rgba16f, binding = 7) uniform   image2D  u_gas_flow;           // (vx, vy, p, rho)
+
+layout(std430, binding = 0) readonly buffer MaterialTableBuf {
+    MaterialEntry materials[1024];
+};
+
+layout(std430, binding = 1) readonly buffer ForceSourceBuf {
+    uint force_count;
+    uint _fpad0;
+    uint _fpad1;
+    uint _fpad2;
+    ForceSource forces[64];
+};
+
+uniform ivec2 u_grid_size;
+
+vec4 sample_bilinear_c0(vec2 pos, ivec2 sz) {
+    vec2 clamped = clamp(pos, vec2(0.0), vec2(sz - ivec2(1)));
+    ivec2 p0 = ivec2(floor(clamped));
+    ivec2 p1 = min(p0 + ivec2(1), sz - ivec2(1));
+    vec2 f = fract(clamped);
+    vec4 v00 = imageLoad(u_gas_c0_in, p0);
+    vec4 v10 = imageLoad(u_gas_c0_in, ivec2(p1.x, p0.y));
+    vec4 v01 = imageLoad(u_gas_c0_in, ivec2(p0.x, p1.y));
+    vec4 v11 = imageLoad(u_gas_c0_in, p1);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+vec4 sample_bilinear_c1(vec2 pos, ivec2 sz) {
+    vec2 clamped = clamp(pos, vec2(0.0), vec2(sz - ivec2(1)));
+    ivec2 p0 = ivec2(floor(clamped));
+    ivec2 p1 = min(p0 + ivec2(1), sz - ivec2(1));
+    vec2 f = fract(clamped);
+    vec4 v00 = imageLoad(u_gas_c1_in, p0);
+    vec4 v10 = imageLoad(u_gas_c1_in, ivec2(p1.x, p0.y));
+    vec4 v01 = imageLoad(u_gas_c1_in, ivec2(p0.x, p1.y));
+    vec4 v11 = imageLoad(u_gas_c1_in, p1);
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+void main() {
+    ivec2 sz = imageSize(u_env_th_out);
+    ivec2 gp = ivec2(gl_GlobalInvocationID.xy);
+    if (gp.x >= sz.x || gp.y >= sz.y) return;
+
+    vec4 flow = imageLoad(u_gas_flow, gp);
+    // 1) CFL-safe RK2 (midpoint) semi-Lagrangian advection — eliminates vertical comb banding in strong wind!
+    vec2 v0 = clamp(flow.xy * 0.12, vec2(-1.15), vec2(1.15));
+    ivec2 mid_gp = clamp(ivec2(round(vec2(gp) - 0.5 * v0)), ivec2(0), sz - ivec2(1));
+    vec2 v_mid = clamp(imageLoad(u_gas_flow, mid_gp).xy * 0.12, vec2(-1.15), vec2(1.15));
+    vec2 back_pos = vec2(gp) - v_mid;
+    vec4 c0 = sample_bilinear_c0(back_pos, sz);
+    vec4 c1 = sample_bilinear_c1(back_pos, sz);
+    vec2 th = imageLoad(u_env_th_in, gp).xy;
+
+    // 2) Sample 4x4 fine cells for moisture, heat, boiling vapor, and gas emission/suction
+    ivec2 base = gp * 4;
+    float wet_add = 0.0;
+    float heat_acc = 0.0;
+    float heat_cnt = 0.0;
+    int solid_cnt = 0;
+
+    for (int dy = 0; dy < 4; ++dy) {
+        int y = base.y + dy;
+        if (y >= u_grid_size.y) break;
+        for (int dx = 0; dx < 4; ++dx) {
+            int x = base.x + dx;
+            if (x >= u_grid_size.x) break;
+            uvec2 cell = imageLoad(u_cells, ivec2(x, y)).xy;
+            uint mid = cell_mat_id(cell);
+            if (mid == 0u || mid >= 1023u) continue;
+            uint ph = cell_phase(cell);
+            if (ph == PHASE_STATIC_SOLID) solid_cnt += 1;
+
+            uint tr = materials[mid].meta0.x;
+            float tc = decode_temp_c(cell_temp_q(cell));
+            if ((tr & TRAIT_WET) != 0u) wet_add += 0.04;
+            heat_acc += tc;
+            heat_cnt += 1.0;
+
+            if ((tr & TRAIT_EMITS_GAS) != 0u) {
+                uint gid = materials[mid].transitions.w;
+                float rate = materials[mid].temps.w;
+                if (gid < 4u) c0[gid] = clamp(c0[gid] + rate, 0.0, 2.0);
+                else if (gid < 8u) c1[gid - 4u] = clamp(c1[gid - 4u] + rate, 0.0, 2.0);
+            }
+            // Inject boiling vapor when liquid exceeds boil_temp
+            if (ph == PHASE_LIQUID && tc >= materials[mid].temps.y && materials[mid].transitions.z > 0u) {
+                uint bg = materials[mid].transitions.z;
+                if (bg < 4u) c0[bg] = clamp(c0[bg] + 0.12, 0.0, 2.5);
+                else if (bg < 8u) c1[bg - 4u] = clamp(c1[bg - 4u] + 0.12, 0.0, 2.5);
+            }
+        }
+    }
+
+    // 3) Gas-Gas ignition (oil_gas + fire_smoke or high macro_temp)
+    if (c0.w > 0.08 && (c1.x > 0.08 || th.x > 180.0)) {
+        float burn = min(c0.w, 0.25);
+        c0.w -= burn;
+        c1.x = min(2.5, c1.x + burn * 1.4);
+        th.x += burn * 160.0;
+    }
+
+    // 4) 4-neighbor diffusion for gas & env_th
+    ivec2 l = ivec2(max(gp.x - 1, 0), gp.y);
+    ivec2 r = ivec2(min(gp.x + 1, sz.x - 1), gp.y);
+    ivec2 t = ivec2(gp.x, max(gp.y - 1, 0));
+    ivec2 b = ivec2(gp.x, min(gp.y + 1, sz.y - 1));
+
+    vec4 c0_nb = 0.25 * (imageLoad(u_gas_c0_in, l) + imageLoad(u_gas_c0_in, r) + imageLoad(u_gas_c0_in, t) + imageLoad(u_gas_c0_in, b));
+    vec4 c1_nb = 0.25 * (imageLoad(u_gas_c1_in, l) + imageLoad(u_gas_c1_in, r) + imageLoad(u_gas_c1_in, t) + imageLoad(u_gas_c1_in, b));
+    vec2 th_nb = 0.25 * (imageLoad(u_env_th_in, l).xy + imageLoad(u_env_th_in, r).xy + imageLoad(u_env_th_in, t).xy + imageLoad(u_env_th_in, b).xy);
+
+    c0 = max(vec4(0.0), mix(c0, c0_nb, 0.36));
+    c1 = max(vec4(0.0), mix(c1, c1_nb, 0.36) * 0.990);
+    // Keep background air near 1.0 unless actively sucked
+    c0.x = mix(c0.x, 1.0, 0.02);
+    float target_t = (heat_cnt > 0.0) ? (heat_acc / heat_cnt) : th_nb.x;
+    th.x = mix(mix(th.x, th_nb.x, 0.30), target_t, 0.16);
+    th.y = clamp(mix(th.y, th_nb.y, 0.35) * 0.985 + wet_add, 0.0, 1.0);
+
+    // 5) State equation: p = T_kelvin * sum(k_i * c_i), rho = sum(m_i * c_i)
+    float T_k = max(200.0, th.x + 273.15) / 297.15;
+    float p = T_k * (c0.x + 0.9 * c0.y + 1.0 * c0.z + 1.15 * c0.w + 1.2 * c1.x + 1.0 * c1.y + 1.0 * c1.z);
+    float rho = c0.x + 0.7 * c0.y + 1.1 * c0.z + 1.25 * c0.w + 0.65 * c1.x + 1.0 * c1.y + 0.9 * c1.z;
+
+    float pl = imageLoad(u_gas_flow, l).z;
+    float pr = imageLoad(u_gas_flow, r).z;
+    float pt = imageLoad(u_gas_flow, t).z;
+    float pb = imageLoad(u_gas_flow, b).z;
+    vec2 f_vel = flow.xy * 0.90;
+    f_vel.x -= 0.45 * (pr - pl);
+    f_vel.y -= 0.45 * (pb - pt) - 0.12 * (rho - 1.0); // buoyant hot/light gas rises!
+
+    // 6) Couple sparse ForceSources (RADIAL blast, VORTEX swirl, DIRECTIONAL wind fan) into wind field!
+    vec2 world_p = vec2(gp * 4 + ivec2(2));
+    for (uint i = 0u; i < min(force_count, 64u); ++i) {
+        ForceSource fs = forces[i];
+        vec2 d = world_p - fs.pos;
+        float dist2 = dot(d, d);
+        if (dist2 > 0.25 && dist2 <= fs.radius * fs.radius) {
+            float dist = sqrt(dist2);
+            float w = 1.0 - dist / fs.radius;
+            vec2 dir = d / dist;
+            if (fs.mode == 0u) {
+                f_vel += dir * (fs.strength * w * 0.35);
+            } else if (fs.mode == 1u) {
+                // VORTEX: tangential swirl + radial suction/push
+                vec2 tang = vec2(-dir.y, dir.x);
+                f_vel += (tang * abs(fs.strength) * 0.45 + dir * fs.strength * 0.25) * w;
+            } else if (fs.mode == 2u) {
+                // DIRECTIONAL wind jet (positive = right, negative = left)
+                f_vel.x += fs.strength * w * 0.45;
+            }
+        }
+    }
+
+    if (solid_cnt >= 8) {
+        // Solid wall barrier: block gas/smoke diffusion & wind completely across walls!
+        c0 = vec4(1.0, 0.0, 0.0, 0.0);
+        c1 = vec4(0.0);
+        f_vel = vec2(0.0);
+    }
+    flow.xy = clamp(f_vel, vec2(-14.0), vec2(14.0));
+    flow.z = p;
+    flow.w = rho;
+
+    imageStore(u_gas_c0_out, gp, c0);
+    imageStore(u_gas_c1_out, gp, c1);
+    imageStore(u_env_th_out, gp, vec4(th, 0.0, 0.0));
+    imageStore(u_gas_flow, gp, flow);
+}

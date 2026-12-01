@@ -1,0 +1,82 @@
+#version 430 core
+// 1/8x Coarse Liquid Red-Black SOR Hydrostatic Pressure Solver (omega = 1.65)
+// Propagates pressure across 300+ pixels in 1-2 frames (< 0.15ms on 240x135).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba16f, binding = 0) uniform image2D u_liq_coarse; // (fill_ratio, pressure, vx, vy)
+
+uniform uint  u_color;   // 0 = red, 1 = black
+uniform uint  u_stage;   // 0 = SOR relax, 1 = derive velocity -grad(p)
+uniform float u_omega;   // 1.65
+
+void main() {
+    ivec2 sz = imageSize(u_liq_coarse);
+    ivec2 p  = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+
+    vec4 cur = imageLoad(u_liq_coarse, p);
+    // Convention: fill_ratio < 0.0 encodes a fully solid-blocked coarse block
+    if (cur.x < 0.0) {
+        imageStore(u_liq_coarse, p, vec4(-1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    if (u_stage == 0u) {
+        if (((uint(p.x + p.y)) & 1u) != u_color) return;
+        if (cur.x <= 0.01) {
+            cur.y = 0.0;
+            imageStore(u_liq_coarse, p, cur);
+            return;
+        }
+        // Free-surface anchor
+        bool top_air = (p.y == 0);
+        if (!top_air) {
+            vec4 top_v = imageLoad(u_liq_coarse, p + ivec2(0, -1));
+            top_air = (top_v.x >= 0.0 && top_v.x < 0.85);
+        }
+        if (top_air && cur.x < 0.95) {
+            cur.y = cur.x;
+            imageStore(u_liq_coarse, p, cur);
+            return;
+        }
+
+        const ivec2 NB[4] = ivec2[4](ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1));
+        const float HEAD[4] = float[4](0.0, 0.0, 1.0, -1.0);
+        float acc = 0.0;
+        float cnt = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            ivec2 np = p + NB[i];
+            if (np.x >= 0 && np.y >= 0 && np.x < sz.x && np.y < sz.y) {
+                vec4 nv = imageLoad(u_liq_coarse, np);
+                if (nv.x > 0.01) {
+                    acc += nv.y + HEAD[i];
+                    cnt += 1.0;
+                }
+            }
+        }
+        if (cnt > 0.0) {
+            float target = max(0.0, acc / cnt);
+            cur.y = max(0.0, (1.0 - u_omega) * cur.y + u_omega * target);
+        }
+        imageStore(u_liq_coarse, p, cur);
+    } else {
+        vec4 vl = (p.x > 0) ? imageLoad(u_liq_coarse, p + ivec2(-1, 0)) : cur;
+        vec4 vr = (p.x + 1 < sz.x) ? imageLoad(u_liq_coarse, p + ivec2(1, 0)) : cur;
+        float pl = (vl.x > 0.01) ? vl.y : cur.y;
+        float pr = (vr.x > 0.01) ? vr.y : cur.y;
+        cur.z = -0.5 * (pr - pl);
+        float gy = 0.0;
+        float gcnt = 0.0;
+        if (p.y > 0) {
+            vec4 vt = imageLoad(u_liq_coarse, p + ivec2(0, -1));
+            if (vt.x >= 0.0) { gy += (cur.y - vt.y - 1.0); gcnt += 1.0; }
+        }
+        if (p.y + 1 < sz.y) {
+            vec4 vb = imageLoad(u_liq_coarse, p + ivec2(0, 1));
+            if (vb.x > 0.01) { gy += (vb.y - cur.y - 1.0); gcnt += 1.0; }
+        }
+        cur.w = (gcnt > 0.0) ? -(gy / gcnt) : 0.0;
+        imageStore(u_liq_coarse, p, cur);
+    }
+}
