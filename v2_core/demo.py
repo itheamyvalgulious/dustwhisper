@@ -210,7 +210,7 @@ def main() -> None:
             self.engine.cells_a.write(patch.tobytes(), viewport=(x0, y0, x1 - x0, y1 - y0))
             self.engine.terrain_dirty = True
 
-        def key_event(self, key: Any, action: Any, modifiers: Any) -> None:
+        def on_key_event(self, key: Any, action: Any, modifiers: Any) -> None:
             keys = self.wnd.keys
             if action != keys.ACTION_PRESS:
                 return
@@ -230,10 +230,10 @@ def main() -> None:
                     ForceSource(float(self.mouse_pos[0]), float(self.mouse_pos[1]), 32.0, 24.0, ForceMode.RADIAL, 2)
                 ])
 
-        def mouse_position_event(self, x: int, y: int, dx: int, dy: int) -> None:
+        def on_mouse_position_event(self, x: int, y: int, dx: int, dy: int) -> None:
             self.mouse_pos = self._screen_to_grid(x, y)
 
-        def mouse_press_event(self, x: int, y: int, button: int) -> None:
+        def on_mouse_press_event(self, x: int, y: int, button: int) -> None:
             self.mouse_pos = self._screen_to_grid(x, y)
             if button == 1:
                 self.left_down = True
@@ -242,18 +242,21 @@ def main() -> None:
                 self.right_down = True
                 self.paint_at(*self.mouse_pos, erase=True)
 
-        def mouse_release_event(self, x: int, y: int, button: int) -> None:
+        def on_mouse_release_event(self, x: int, y: int, button: int) -> None:
             if button == 1:
                 self.left_down = False
             elif button == 2:
                 self.right_down = False
 
-        def mouse_drag_event(self, x: int, y: int, dx: int, dy: int) -> None:
+        def on_mouse_drag_event(self, x: int, y: int, dx: int, dy: int) -> None:
             self.mouse_pos = self._screen_to_grid(x, y)
             if self.left_down:
                 self.paint_at(*self.mouse_pos, erase=False)
             elif self.right_down:
                 self.paint_at(*self.mouse_pos, erase=True)
+
+        def on_mouse_scroll_event(self, x_offset: float, y_offset: float) -> None:
+            self.brush_radius = max(2, min(40, self.brush_radius + (2 if y_offset > 0 else -2)))
 
         def on_render(self, time_sec: float, frame_time: float) -> None:
             if self.left_down:
