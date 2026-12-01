@@ -59,8 +59,11 @@ void main() {
     if (gp.x >= sz.x || gp.y >= sz.y) return;
 
     vec4 flow = imageLoad(u_gas_flow, gp);
-    // 1) Semi-Lagrangian advection of gas concentrations along shared wind field!
-    vec2 back_pos = vec2(gp) - flow.xy * 0.25;
+    // 1) CFL-safe RK2 (midpoint) semi-Lagrangian advection — eliminates vertical comb banding in strong wind!
+    vec2 v0 = clamp(flow.xy * 0.12, vec2(-1.15), vec2(1.15));
+    ivec2 mid_gp = clamp(ivec2(round(vec2(gp) - 0.5 * v0)), ivec2(0), sz - ivec2(1));
+    vec2 v_mid = clamp(imageLoad(u_gas_flow, mid_gp).xy * 0.12, vec2(-1.15), vec2(1.15));
+    vec2 back_pos = vec2(gp) - v_mid;
     vec4 c0 = sample_bilinear_c0(back_pos, sz);
     vec4 c1 = sample_bilinear_c1(back_pos, sz);
     vec2 th = imageLoad(u_env_th_in, gp).xy;
@@ -123,8 +126,8 @@ void main() {
     vec4 c1_nb = 0.25 * (imageLoad(u_gas_c1_in, l) + imageLoad(u_gas_c1_in, r) + imageLoad(u_gas_c1_in, t) + imageLoad(u_gas_c1_in, b));
     vec2 th_nb = 0.25 * (imageLoad(u_env_th_in, l).xy + imageLoad(u_env_th_in, r).xy + imageLoad(u_env_th_in, t).xy + imageLoad(u_env_th_in, b).xy);
 
-    c0 = max(vec4(0.0), mix(c0, c0_nb, 0.28));
-    c1 = max(vec4(0.0), mix(c1, c1_nb, 0.28) * 0.990);
+    c0 = max(vec4(0.0), mix(c0, c0_nb, 0.36));
+    c1 = max(vec4(0.0), mix(c1, c1_nb, 0.36) * 0.990);
     // Keep background air near 1.0 unless actively sucked
     c0.x = mix(c0.x, 1.0, 0.02);
     float target_t = (heat_cnt > 0.0) ? (heat_acc / heat_cnt) : th_nb.x;

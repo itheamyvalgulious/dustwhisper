@@ -126,22 +126,23 @@ class V2GpuEngine:
         self.frame_id += 1
         self.material_ssbo.bind_to_storage_buffer(0)
 
-        # 1) 1/4x Gas, Wind, Macro Temp & Moisture (1 pass)
+        # 1) 1/4x Gas, Wind, Macro Temp & Moisture (2 RK2 CFL-safe substeps for smooth wind plumes)
         self.cells_a.bind_to_image(0, read=True, write=False)
-        self.gas_c0_a.bind_to_image(1, read=True, write=False)
-        self.gas_c0_b.bind_to_image(2, read=False, write=True)
-        self.gas_c1_a.bind_to_image(3, read=True, write=False)
-        self.gas_c1_b.bind_to_image(4, read=False, write=True)
-        self.env_th_a.bind_to_image(5, read=True, write=False)
-        self.env_th_b.bind_to_image(6, read=False, write=True)
         self.gas_flow.bind_to_image(7, read=True, write=True)
         self.force_ssbo.bind_to_storage_buffer(1)
         self.prog_gas_env["u_grid_size"].value = (self.width, self.height)
-        self.prog_gas_env.run(_div_ceil(self.env_w, 16), _div_ceil(self.env_h, 16), 1)
-        self.gas_c0_a, self.gas_c0_b = self.gas_c0_b, self.gas_c0_a
-        self.gas_c1_a, self.gas_c1_b = self.gas_c1_b, self.gas_c1_a
-        self.env_th_a, self.env_th_b = self.env_th_b, self.env_th_a
-        self.ctx.memory_barrier()
+        for _ in range(2):
+            self.gas_c0_a.bind_to_image(1, read=True, write=False)
+            self.gas_c0_b.bind_to_image(2, read=False, write=True)
+            self.gas_c1_a.bind_to_image(3, read=True, write=False)
+            self.gas_c1_b.bind_to_image(4, read=False, write=True)
+            self.env_th_a.bind_to_image(5, read=True, write=False)
+            self.env_th_b.bind_to_image(6, read=False, write=True)
+            self.prog_gas_env.run(_div_ceil(self.env_w, 16), _div_ceil(self.env_h, 16), 1)
+            self.gas_c0_a, self.gas_c0_b = self.gas_c0_b, self.gas_c0_a
+            self.gas_c1_a, self.gas_c1_b = self.gas_c1_b, self.gas_c1_a
+            self.env_th_a, self.env_th_b = self.env_th_b, self.env_th_a
+            self.ctx.memory_barrier()
 
         # 2) 1/2x 4-Channel Typed Optics BEFORE reactions (3 multi-level passes)
         self.cells_a.bind_to_image(0, read=True, write=False)
