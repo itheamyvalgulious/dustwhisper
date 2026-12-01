@@ -18,7 +18,8 @@ layout(std430, binding = 0) readonly buffer MaterialTableBuf {
 };
 
 void main() {
-    ivec2 gp = clamp(ivec2(v_uv * vec2(u_grid_size)), ivec2(0), u_grid_size - ivec2(1));
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    ivec2 gp = clamp(ivec2(uv * vec2(u_grid_size)), ivec2(0), u_grid_size - ivec2(1));
     uvec2 cell = texelFetch(u_cells, gp, 0).xy;
     uint mid = cell_mat_id(cell);
 
@@ -37,7 +38,7 @@ void main() {
     }
 
     // Composite 4-channel typed light with soft Reinhard tone mapping (prevents whiteout blow-out)
-    vec4 ld = texture(u_light_dose, v_uv);
+    vec4 ld = texture(u_light_dose, uv);
     vec3 light_raw = vec3(1.0, 0.95, 0.85) * ld.r
                    + vec3(1.0, 0.92, 0.50) * ld.g
                    + vec3(0.92, 0.25, 0.88) * ld.b
@@ -46,8 +47,8 @@ void main() {
     col = col * (0.45 + 0.85 * light_tm) + light_tm * 0.16;
 
     // Composite translucent gases
-    vec4 g0 = texture(u_gas_c0, v_uv);
-    vec4 g1 = texture(u_gas_c1, v_uv);
+    vec4 g0 = texture(u_gas_c0, uv);
+    vec4 g1 = texture(u_gas_c1, uv);
     vec3 gas_col = vec3(0.65, 0.80, 0.95) * g0.y
                  + vec3(0.45, 0.92, 0.20) * g0.z
                  + vec3(0.32, 0.24, 0.14) * g0.w

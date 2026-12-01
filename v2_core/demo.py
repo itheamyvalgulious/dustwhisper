@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from typing import Any
 
@@ -135,12 +136,14 @@ def build_preset_grid(width: int, height: int, compiler: SpellMaterialCompiler, 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Dustwhisper v2 GPU-Native Interactive Demo")
+    parser = argparse.ArgumentParser(description="Dustwhisper v2 GPU-Native Interactive Demo", add_help=False)
     parser.add_argument("--width", type=int, default=640, help="Simulation grid width")
     parser.add_argument("--height", type=int, default=360, help="Simulation grid height")
     parser.add_argument("--scale", type=int, default=2, help="Window pixel scale factor")
     parser.add_argument("--preset", type=int, default=1, choices=(1, 2, 3), help="Initial preset scene")
-    args = parser.parse_args()
+    args, remaining_argv = parser.parse_known_args()
+    # Strip custom flags before moderngl_window parses sys.argv
+    sys.argv = [sys.argv[0], *remaining_argv]
 
     import moderngl_window as mglw
 
@@ -156,8 +159,9 @@ def main() -> None:
             self.compiler = build_default_compiler()
             self.engine = V2GpuEngine(self.ctx, args.width, args.height, self.compiler)
             self.brush_idx = 0
-            self.brush_radius = 6
-            self.mouse_down = False
+            self.brush_radius = 8
+            self.left_down = False
+            self.right_down = False
             self.mouse_pos = (args.width // 2, args.height // 2)
             self._fps_t0 = time.perf_counter()
             self._fps_frames = 0
@@ -168,31 +172,41 @@ def main() -> None:
             self.engine.cells_a.write(grid.tobytes())
             self.engine.terrain_dirty = True
 
-        def paint_at(self, gx: int, gy: int) -> None:
-            slug, _ = BRUSH_PALETTE[self.brush_idx]
-            spec = self.compiler.materials_by_slug[slug]
+        def _screen_to_grid(self, x: int, y: int) -> tuple[int, int]:
+            ww = max(1, int(getattr(self.wnd, "width", args.width * args.scale)))
+            wh = max(1, int(getattr(self.wnd, "height", args.height * args.scale)))
+            gx = max(0, min(args.width - 1, int(x * args.width / ww)))
+            gy = max(0, min(args.height - 1, int(y * args.height / wh)))
+            return gx, gy
+
+        def paint_at(self, gx: int, gy: int, *, erase: bool = False) -> None:
             r = self.brush_radius
             x0, x1 = max(0, gx - r), min(args.width, gx + r + 1)
             y0, y1 = max(0, gy - r), min(args.height, gy + r + 1)
             if x0 >= x1 or y0 >= y1:
                 return
+
             patch = np.zeros((y1 - y0, x1 - x0, 2), dtype=np.uint32)
-            flags = CellFlag.HAS_CUSTOM_RULE if (spec.traits & Trait.HAS_CUSTOM_RULE) else CellFlag.NONE
-            if spec.traits & Trait.BURNING:
-                flags |= CellFlag.BURNING
-            tq = encode_temp(1350.0 if slug == "iron_liquid" else (500.0 if slug == "fire_powder" else 24.0))
-            core = (
-                LIQUID_MASS_FULL
-                if spec.default_phase == Phase.LIQUID
-                else (SUPPORT_ANCHOR if spec.default_phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID) else 0)
-            )
-            cx_w = pack_cell_x(spec.material_id, spec.default_phase, int(min(255, round(spec.base_integrity))), tq, flags)
-            cy_w = pack_cell_y(core, 200, (gx * 37 + gy * 17) & 0xFF, 0)
-            for py in range(y0, y1):
-                for px in range(x0, x1):
-                    if (px - gx) ** 2 + (py - gy) ** 2 <= r * r:
-                        patch[py - y0, px - x0, 0] = cx_w
-                        patch[py - y0, px - x0, 1] = cy_w
+            if not erase:
+                slug, _ = BRUSH_PALETTE[self.brush_idx]
+                spec = self.compiler.materials_by_slug[slug]
+                flags = CellFlag.HAS_CUSTOM_RULE if (spec.traits & Trait.HAS_CUSTOM_RULE) else CellFlag.NONE
+                if spec.traits & Trait.BURNING:
+                    flags |= CellFlag.BURNING
+                tq = encode_temp(1350.0 if slug == "iron_liquid" else (500.0 if slug == "fire_powder" else 24.0))
+                core = (
+                    LIQUID_MASS_FULL
+                    if spec.default_phase == Phase.LIQUID
+                    else (SUPPORT_ANCHOR if spec.default_phase in (Phase.STATIC_SOLID, Phase.BIO_SOLID) else 0)
+                )
+                cx_w = pack_cell_x(spec.material_id, spec.default_phase, int(min(255, round(spec.base_integrity))), tq, flags)
+                cy_w = pack_cell_y(core, 200, (gx * 37 + gy * 17) & 0xFF, 0)
+                for py in range(y0, y1):
+                    for px in range(x0, x1):
+                        if (px - gx) ** 2 + (py - gy) ** 2 <= r * r:
+                            patch[py - y0, px - x0, 0] = cx_w
+                            patch[py - y0, px - x0, 1] = cy_w
+
             self.engine.cells_a.write(patch.tobytes(), viewport=(x0, y0, x1 - x0, y1 - y0))
             self.engine.terrain_dirty = True
 
@@ -213,22 +227,39 @@ def main() -> None:
                 self.load_preset(3)
             elif key == keys.SPACE:
                 self.engine.upload_force_sources([
-                    ForceSource(float(self.mouse_pos[0]), float(self.mouse_pos[1]), 28.0, 22.0, ForceMode.RADIAL, 2)
+                    ForceSource(float(self.mouse_pos[0]), float(self.mouse_pos[1]), 32.0, 24.0, ForceMode.RADIAL, 2)
                 ])
 
+        def mouse_position_event(self, x: int, y: int, dx: int, dy: int) -> None:
+            self.mouse_pos = self._screen_to_grid(x, y)
+
         def mouse_press_event(self, x: int, y: int, button: int) -> None:
-            self.mouse_down = True
-            self.mouse_pos = (x // args.scale, y // args.scale)
+            self.mouse_pos = self._screen_to_grid(x, y)
+            if button == 1:
+                self.left_down = True
+                self.paint_at(*self.mouse_pos, erase=False)
+            elif button == 2:
+                self.right_down = True
+                self.paint_at(*self.mouse_pos, erase=True)
 
         def mouse_release_event(self, x: int, y: int, button: int) -> None:
-            self.mouse_down = False
+            if button == 1:
+                self.left_down = False
+            elif button == 2:
+                self.right_down = False
 
         def mouse_drag_event(self, x: int, y: int, dx: int, dy: int) -> None:
-            self.mouse_pos = (x // args.scale, y // args.scale)
+            self.mouse_pos = self._screen_to_grid(x, y)
+            if self.left_down:
+                self.paint_at(*self.mouse_pos, erase=False)
+            elif self.right_down:
+                self.paint_at(*self.mouse_pos, erase=True)
 
         def on_render(self, time_sec: float, frame_time: float) -> None:
-            if self.mouse_down:
-                self.paint_at(*self.mouse_pos)
+            if self.left_down:
+                self.paint_at(*self.mouse_pos, erase=False)
+            elif self.right_down:
+                self.paint_at(*self.mouse_pos, erase=True)
             self.engine.step()
             self.ctx.screen.use()
             self.engine.render()
@@ -241,7 +272,7 @@ def main() -> None:
                 self.wnd.title = (
                     f"Dustwhisper v2 ({args.width}x{args.height}) | "
                     f"{fps:.1f} FPS ({1000.0 / max(1e-3, fps):.2f} ms) | "
-                    f"Brush[1-0]: {mat_label} | Presets: F1/F2/F3 | Blast: Space"
+                    f"Brush[1-0]: {mat_label} | LMB:Paint RMB:Erase | F1/F2/F3 | Blast:Space"
                 )
                 self._fps_t0 = now
                 self._fps_frames = 0
