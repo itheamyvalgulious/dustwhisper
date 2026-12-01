@@ -8,7 +8,7 @@ The previous `oracle_game` architecture failed on both performance and feel for 
 
 **v2 replaces "strict physical fidelity" with four GPU-native game-engineering techniques** that break the 1-cell/pass barrier while keeping the full frame under **~18 compute passes** and zero per-frame CPU readbacks:
 
-1. **Tile-Shifted Shared-Memory (LDS) Sub-Stepping**: Instead of 1 global pass = 1 cell of motion, each workgroup loads a `32×32` tile (+2px halo = `36×36`) into GPU Shared Memory (LDS), runs **8 fast 2×2 Margolus substeps inside LDS** (nanosecond latency, zero global barriers), and writes back. Alternating the tile origin `(0,0) ↔ (16,16)` across just **2 global passes/frame** achieves **16 cells/frame** of local wave travel with zero seam passes.
+1. **Tile-Shifted Shared-Memory (LDS) Sub-Stepping**: Instead of 1 global pass = 1 cell of motion, each workgroup loads a strictly disjoint `32×32` tile into GPU Shared Memory (LDS) (zero inter-tile overlap => exact integer mass conservation), runs **8 fast 2×2 Margolus substeps inside LDS** (nanosecond latency, zero global barriers), and writes back. Alternating the tile origin `(0,0) ↔ (16,16)` across just **2 global passes/frame** achieves **16 cells/frame** of local wave travel with zero seam passes.
 2. **Hybrid Ballistic Particle Promotion (`ActiveParticles` SSBO)**: Grid cells moving slowly settle in LDS. Any cell entering free-fall (`|v| >= 3 px/frame`) or blasted by an explosion is promoted into a 128K-slot GPU particle buffer, updated at arbitrary speed (10–30+ px/frame) with real acceleration and arcs, and atomically re-deposited into the grid on impact.
 3. **Coarse-Grid Multiscale Acceleration (`1/8×` Pressure & Support)**: Hydrostatic pressure (for fast U-tubes and siphons) and structural anchor reachability (for instant bridge/tree collapse) are solved on a tiny **`1/8×` grid (`240×135`)** where 1 step crosses 8 pixels—propagating signals across an entire 1080p screen in **1–2 frames** (< 0.15 ms) and steering the fine LDS solver.
 4. **80/20 Two-Tier Reactions + Compiler-Mediated LLM Interface**: 80% of physical/chemical interactions emerge automatically from a **32-bit Material Trait Mask** (zero rules for the LLM to write). Only the 20% magical exceptions use **O(1) sparse custom rule slots** matched by Tag/Carrier, compiled and conservation-checked by a local `SpellMaterialCompiler`.
@@ -30,7 +30,7 @@ Total footprint: **8 bytes/cell** (~33.2 MB for double-buffered 1080p—an 85%+ 
 | `x` | `12..19` (8b) | `integrity` | `0..255` normalized structural health (for `LIQUID`: reagent potency, e.g., acid strength) |
 | `x` | `20..27` (8b) | `temp_q` | Quantized temperature: `-60°C .. +1470°C` (6°C/step) |
 | `x` | `28..31` (4b) | `flags` | `bit0: REACTION_LATCHED`, `bit1: BURNING`, `bit2: HAS_CUSTOM_RULE`, `bit3: JUST_DEPOSITED` |
-| `y` | `0..11` (12b) | **Phase-Unioned Core Scalar** | **LIQUID**: `mass` (`0..4095`, `M_FULL=2048`, `K_COMP=2`, max depth 1023px).<br>**STATIC_SOLID / BIO_SOLID**: `support` (`0..4095`, `4095` = anchor).<br>**POWDER**: packed settle state (`bits 0..3`: sleep ticks, `bits 4..7`: signed `vx` in `[-7..+7]`, `bits 8..11`: signed `vy` in `[-7..+7]`). |
+| `y` | `0..11` (12b) | **Phase-Unioned Core Scalar** | **LIQUID**: `mass` (`0..4095`, `M_FULL=2048`, `K_COMP=16` for 8× stronger fine pressure gradient; coarse `1/8×` SOR handles screen-wide hydrostatic head).<br>**STATIC_SOLID / BIO_SOLID**: `support` (`0..4095`, `4095` = anchor).<br>**POWDER**: packed settle state (`bits 0..3`: sleep ticks, `bits 4..7`: signed `vx` in `[-7..+7]`, `bits 8..11`: signed `vy` in `[-7..+7]`). |
 | `y` | `12..19` (8b) | `aux_life` | Plant growth energy / reaction cooldown ticks / corruption charge |
 | `y` | `20..27` (8b) | `color_seed` | Per-cell visual grain seed (preserved across swaps and particle flight) |
 | `y` | `28..31` (4b) | `dir_meta` | Growth heading (0..7) + branch state / custom rule state machine |
@@ -63,8 +63,8 @@ struct ActiveParticle {
 
 ### 2.4 Hot-Reloadable Rule Tables (SSBOs)
 
-* **`MaterialTable[1024]`** (64 bytes/material): `traits_mask (u32)`, `default_phase`, `density`, `viscosity (16..256)`, `friction`, `base_integrity`, `support_decay`, `ignite_temp`, `melt_temp`, `boil_temp`, `freeze_temp`, `melt_mat`, `freeze_mat`, `boil_gas`, `emit_gas_id`, `emit_gas_rate`, `emit_light_ch`, `emit_light_intensity`, `custom_rule_offset`, `custom_rule_count (0..4)`.
-* **`CustomRuleTable[2048]`** (32 bytes/rule): `trigger_kind`, `match_mask_or_id`, `threshold`, `temp_min`, `temp_max`, `probability`, `cooldown_ticks`, `action_kind`, `target_id`, `param_a`, `param_b`, `flags`.
+* **`MaterialTable[1024]`** (96 bytes/material, `6 × 16B` std430): `traits_mask (u32)`, `default_phase`, `density`, `viscosity (16..256)`, `friction`, `base_integrity`, `support_decay`, `ignite_temp`, `melt_temp`, `boil_temp`, `freeze_temp`, `melt_mat`, `freeze_mat`, `boil_gas`, `emit_gas_id`, `emit_gas_rate`, `emit_light_ch`, `emit_light_intensity`, `custom_rule_offset`, `custom_rule_count (0..4)`.
+* **`CustomRuleTable[2048]`** (64 bytes/rule, `4 × 16B` std430): `trigger_kind`, `match_mask_or_id`, `threshold`, `temp_min`, `temp_max`, `probability`, `cooldown_ticks`, `action_kind`, `target_id`, `param_a`, `param_b`, `flags`.
 
 ---
 
@@ -91,14 +91,14 @@ Liquid updates in **two stages** that eliminate slow $O(L^2)$ waves, 32px bounda
 
 #### Stage A: Coarse Hydrostatic Pressure (`1/8×` = `240×135`, 3 tiny passes, < 0.15 ms)
 1. **Downsample**: Each `8×8` cell block sums its liquid `mass` into `fill_ratio` and marks solid-blocked block edges.
-2. **Pressure Solve (4 iterations Red-Black SOR, $\omega = 1.65$ on `240×135`)**:
+2. **Pressure Solve (8 iterations Red-Black SOR, $\omega = 1.65$ on `240×135`, coupling strictly across liquid blocks `fill > 0.01` to prevent pressure leaks across thin walls)**:
    * Surface blocks (`fill_ratio < 0.9` or `Air` above) anchor `p = fill_ratio`.
    * Interior liquid blocks relax $p_{i,j} \leftarrow (1-\omega)p_{i,j} + \frac{\omega}{N}\sum_{\text{open neighbors}}(p_{\text{nb}} + \Delta y_{\text{nb}})$, where top neighbor contributes `+1` hydrostatic head and bottom contributes `-1`.
    * Because 1 coarse cell = 8 fine pixels and SOR over-relaxes, pressure crosses a **300px U-tube in 1–2 frames**.
 3. **Velocity Derivation**: Compute coarse liquid pressure-gradient velocity `liq_vel = -grad(p)` (masked by solid walls) and store in `liq_coarse.zw`.
 
 #### Stage B: Tile-Shifted 2×2 LDS Relaxation (2 global passes/frame × 8 LDS substeps = 16 substeps/frame)
-Workgroup loads `32×32` + 2px halo into LDS (`uvec2 lds[36][36]`) and samples `liq_coarse` for its `4×4` coarse blocks. For `step = 0..7`, alternating 2×2 offset `(0,0) → (1,1) → (1,0) → (0,1)` inside LDS:
+Workgroup loads strictly disjoint `32×32` into LDS (`uvec2 s_tile[32][32]`) with half-tile shifts `(0,0)` and `(16,16)` and samples `liq_coarse` for its `4×4` coarse blocks. For `step = 0..7`, alternating 2×2 offset `(0,0) → (1,1) → (1,0) → (0,1)` inside LDS:
 
 1. **Vertical Compressible-Mass Gravity & Upward U-Tube Push** on `(TL, BL)` and `(TR, BR)` (same `material_id` or `Air`):
    ```glsl
@@ -266,3 +266,15 @@ To preserve full creative freedom for non-realtime LLM spell/material crafting w
 | **10. Direct Composite Render** | 1 (Graphics) | Screen | Fragment shader directly samples `cell_state` (with smooth `mass / 2048.0` liquid height), `ActiveParticles`, `gas_conc`, and `light_dose` |
 
 **Total Steady-State Cost**: **17 Compute Passes + 1 Render Pass**, **0 per-frame CPU readbacks**, **~16× higher local wave speed** than single-step 2×2 CA, arbitrary ballistic velocities via `ActiveParticles`, and screen-wide 1–2 frame pressure/support propagation via `1/8×` coarse grids.
+
+---
+
+## 6. Verified Implementation Notes (Mesa `llvmpipe` OpenGL 4.5 + Visual Verification)
+
+All shaders in `v2_core/shaders/` have been validated with Khronos `glslangValidator` and executed end-to-end on OpenGL 4.5 (`tests/test_v2_core.py` + `tests/test_v2_gpu_llvmpipe.py`, 25/25 passing):
+
+* **Exact Mass Conservation (`diff == 0`)**: Switching `motion_lds.comp` from a 2px-halo `36×36` LDS tile to strictly disjoint `32×32` tiles with `(0,0) ↔ (16,16)` half-tile shift eliminated all cross-seam flux divergence.
+* **Wall-Sealed RK2 Gas/Wind Advection**: `gas_env_step.comp` runs 2 CFL-safe RK2 midpoint substeps per frame and blocks diffusion/wind at `solid_cnt >= 8` walls, eliminating both cross-wall gas leaks and fast-wind vertical banding.
+* **4-Iteration LDS Fine Support**: `reactions_lds.comp` runs 4 fine support relaxation iterations inside LDS (0 extra global passes) so tall `BIO_SOLID` trees (~42 cells) stay standing on `soil_powder` while severed canopies detach within ~10 frames.
+* **3×3 Spiral Atomic Particle Deposit**: `particles_step.comp` scans a 3×3 spiral around `last_empty` on impact so wind-blown sand and explosive debris pile cleanly against walls without contention loss.
+* **Interactive GPU Demo**: Run `uv run python -m v2_core.demo --width 960 --height 540 --scale 2 --preset 1` (`1–0` brushes, scroll wheel radius, `F1/F2/F3` presets, `Space` radial blast).
