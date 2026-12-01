@@ -1,7 +1,8 @@
 #version 430 core
 // 1/2x 4-Channel Parallel Typed Optics & Wall-Occluded Global Illumination
 // Channels: R=visible, G=holy, B=chaos, A=magic.
-// Runs BEFORE reactions_lds so light reactions consume current-frame dose with real wall shadows.
+// Optimized: stride==0 precomputes opacity + emission once from u_cells (1x read);
+// stride==1,2,4,8 read only L2-resident r8 opacity + rgba16f light/emit (~25x less VRAM bandwidth!).
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -10,64 +11,62 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(rg32ui,  binding = 0) readonly  uniform uimage2D u_cells;
 layout(rgba16f, binding = 1) readonly  uniform image2D  u_light_in;
 layout(rgba16f, binding = 2) writeonly uniform image2D  u_light_out;
+layout(r8,      binding = 3) uniform   image2D  u_optics_opq;
+layout(rgba16f, binding = 4) uniform   image2D  u_optics_emit;
 
 layout(std430, binding = 0) readonly buffer MaterialTableBuf {
     MaterialEntry materials[1024];
 };
 
 uniform ivec2 u_grid_size;
-uniform int   u_step; // multi-scale stride: 1, 2, 4, 8
-
-float block_opacity(ivec2 op) {
-    ivec2 base = op * 2;
-    float opq = 0.0;
-    for (int dy = 0; dy < 2; ++dy) {
-        int y = clamp(base.y + dy, 0, u_grid_size.y - 1);
-        for (int dx = 0; dx < 2; ++dx) {
-            int x = clamp(base.x + dx, 0, u_grid_size.x - 1);
-            uvec2 c = imageLoad(u_cells, ivec2(x, y)).xy;
-            uint mid = cell_mat_id(c);
-            if (mid == 0u || mid >= 1023u) continue;
-            uint ph = cell_phase(c);
-            if (ph == PHASE_STATIC_SOLID) opq += 0.25;
-            else if (ph == PHASE_BIO_SOLID) opq += 0.14;
-            else if (ph == PHASE_POWDER) opq += 0.10;
-            else opq += 0.04; // liquids stay translucent!
-        }
-    }
-    return clamp(opq, 0.0, 0.96);
-}
+uniform ivec2 u_ring_origin;
+uniform int   u_step; // 0 = precompute opacity+emit, >0 = propagate stride (1, 2, 4, 8)
 
 void main() {
     ivec2 sz = imageSize(u_light_out);
     ivec2 op = ivec2(gl_GlobalInvocationID.xy);
     if (op.x >= sz.x || op.y >= sz.y) return;
 
-    ivec2 base = op * 2;
-    vec4 emitted = vec4(0.0);
-    for (int dy = 0; dy < 2; ++dy) {
-        int y = min(u_grid_size.y - 1, base.y + dy);
-        for (int dx = 0; dx < 2; ++dx) {
-            int x = min(u_grid_size.x - 1, base.x + dx);
-            uvec2 c = imageLoad(u_cells, ivec2(x, y)).xy;
-            uint mid = cell_mat_id(c);
-            if (mid == 0u || mid >= 1023u) continue;
-            uint tr = materials[mid].meta0.x;
-            if ((tr & TRAIT_EMITS_LIGHT) != 0u) {
-                uint ch = materials[mid].custom_light.x & 3u;
-                float inten = uintBitsToFloat(materials[mid].custom_light.y);
-                emitted[ch] = max(emitted[ch], inten);
+    ivec2 ring_op_orig = u_ring_origin / 2;
+    ivec2 rop = ring_coord(op, ring_op_orig, sz);
+
+    if (u_step == 0) {
+        ivec2 base = op * 2;
+        vec4 emitted = vec4(0.0);
+        float opq = 0.0;
+        for (int dy = 0; dy < 2; ++dy) {
+            int y = min(u_grid_size.y - 1, base.y + dy);
+            for (int dx = 0; dx < 2; ++dx) {
+                int x = min(u_grid_size.x - 1, base.x + dx);
+                uvec2 c = imageLoad(u_cells, ring_coord(ivec2(x, y), u_ring_origin, u_grid_size)).xy;
+                uint mid = cell_mat_id(c);
+                if (mid == 0u || mid >= 1023u) continue;
+                uint ph = cell_phase(c);
+                if (ph == PHASE_STATIC_SOLID) opq += 0.25;
+                else if (ph == PHASE_BIO_SOLID) opq += 0.14;
+                else if (ph == PHASE_POWDER) opq += 0.10;
+                else opq += 0.04;
+
+                uint tr = materials[mid].meta0.x;
+                if ((tr & TRAIT_EMITS_LIGHT) != 0u) {
+                    uint ch = materials[mid].custom_light.x & 3u;
+                    float inten = uintBitsToFloat(materials[mid].custom_light.y);
+                    emitted[ch] = max(emitted[ch], inten);
+                }
             }
         }
+        imageStore(u_optics_opq, rop, vec4(clamp(opq, 0.0, 0.96), 0.0, 0.0, 0.0));
+        imageStore(u_optics_emit, rop, emitted);
+        return;
     }
 
-    float self_opq = block_opacity(op);
-    // Distance attenuation scales with stride so GI decays smoothly across rooms
+    vec4 emitted = imageLoad(u_optics_emit, rop);
+    float self_opq = imageLoad(u_optics_opq, rop).r;
     float stride_f = float(max(1, u_step));
     float dist_atten = pow(0.972, stride_f);
     float self_trans = clamp(1.0 - self_opq * 0.75, 0.08, 0.96);
 
-    vec4 cur = imageLoad(u_light_in, op);
+    vec4 cur = imageLoad(u_light_in, rop);
     vec4 nb_acc = vec4(0.0);
     const ivec2 NB[8] = ivec2[8](
         ivec2(-1,0), ivec2(1,0), ivec2(0,-1), ivec2(0,1),
@@ -75,18 +74,18 @@ void main() {
     );
 
     for (int i = 0; i < 8; ++i) {
-        ivec2 np = op + NB[i] * max(1, u_step);
+        ivec2 np = op + NB[i] * u_step;
         if (np.x < 0 || np.y < 0 || np.x >= sz.x || np.y >= sz.y) continue;
-        // Midpoint occlusion check so solid walls cast real shadows!
         float mid_trans = 1.0;
         if (u_step >= 2) {
             ivec2 midp = op + NB[i] * (u_step / 2);
-            mid_trans = clamp(1.0 - block_opacity(midp), 0.02, 1.0);
+            float mid_opq = imageLoad(u_optics_opq, ring_coord(midp, ring_op_orig, sz)).r;
+            mid_trans = clamp(1.0 - mid_opq, 0.02, 1.0);
         }
         float diag_w = (i >= 4) ? 0.90 : 1.0;
-        nb_acc = max(nb_acc, imageLoad(u_light_in, np) * (dist_atten * mid_trans * diag_w));
+        nb_acc = max(nb_acc, imageLoad(u_light_in, ring_coord(np, ring_op_orig, sz)) * (dist_atten * mid_trans * diag_w));
     }
 
     vec4 out_light = max(emitted, max(cur * 0.86, nb_acc * self_trans));
-    imageStore(u_light_out, op, out_light);
+    imageStore(u_light_out, rop, out_light);
 }

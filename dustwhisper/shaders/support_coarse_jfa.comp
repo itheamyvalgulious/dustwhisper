@@ -1,6 +1,6 @@
 #version 430 core
 // Event-Driven 1/8x Coarse Structural Support Jump-Flood / Relaxation
-// Only dispatched when terrain_dirty != 0 (0 passes in steady state).
+// Supports toroidal ring-buffer addressing + open-world horizon provisional anchors.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -15,12 +15,17 @@ layout(std430, binding = 0) readonly buffer MaterialTableBuf {
 };
 
 uniform ivec2 u_grid_size;
-uniform int   u_stride; // 0 = seed from cells, >0 = propagate stride
+uniform ivec2 u_ring_origin;
+uniform int   u_stride;     // 0 = seed from cells, >0 = propagate stride
+uniform uint  u_open_world; // 1 = outer sim-window border solids act as provisional horizon anchors
 
 void main() {
     ivec2 sz = imageSize(u_support_out);
     ivec2 cp = ivec2(gl_GlobalInvocationID.xy);
     if (cp.x >= sz.x || cp.y >= sz.y) return;
+
+    ivec2 ring_c = u_ring_origin / 8;
+    ivec2 rcp = ring_coord(cp, ring_c, sz);
 
     if (u_stride == 0) {
         ivec2 base = cp * 8;
@@ -32,7 +37,7 @@ void main() {
             for (int dx = 0; dx < 8; ++dx) {
                 int x = base.x + dx;
                 if (x >= u_grid_size.x) break;
-                uvec2 c = imageLoad(u_cells, ivec2(x, y)).xy;
+                uvec2 c = imageLoad(u_cells, ring_coord(ivec2(x, y), u_ring_origin, u_grid_size)).xy;
                 uint mid = cell_mat_id(c);
                 if (mid == 0u || mid >= 1023u) continue;
                 uint ph = cell_phase(c);
@@ -43,13 +48,17 @@ void main() {
                 }
             }
         }
-        // Encode: bit 15 = has_solid block, bits 0..11 = support value
+        // Prevent false collapse of mountains/bridges extending past the loaded simulation horizon
+        if (u_open_world != 0u && has_solid &&
+            (cp.x == 0 || cp.x == sz.x - 1 || cp.y == 0 || cp.y == sz.y - 1)) {
+            has_anchor = true;
+        }
         uint out_v = (has_solid ? 0x8000u : 0u) | (has_anchor ? SUPPORT_ANCHOR : 0u);
-        imageStore(u_support_out, cp, uvec4(out_v, 0u, 0u, 0u));
+        imageStore(u_support_out, rcp, uvec4(out_v, 0u, 0u, 0u));
         return;
     }
 
-    uint cur = imageLoad(u_support_in, cp).r;
+    uint cur = imageLoad(u_support_in, rcp).r;
     bool has_solid = (cur & 0x8000u) != 0u;
     uint best = cur & 0xFFFu;
     if (has_solid) {
@@ -57,12 +66,12 @@ void main() {
         for (int i = 0; i < 4; ++i) {
             ivec2 np = cp + NB[i] * u_stride;
             if (np.x >= 0 && np.y >= 0 && np.x < sz.x && np.y < sz.y) {
-                uint nv = imageLoad(u_support_in, np).r & 0xFFFu;
+                uint nv = imageLoad(u_support_in, ring_coord(np, ring_c, sz)).r & 0xFFFu;
                 uint decay = uint(u_stride) * 64u;
                 uint cand = (nv > decay) ? (nv - decay) : 0u;
                 best = max(best, cand);
             }
         }
     }
-    imageStore(u_support_out, cp, uvec4((has_solid ? 0x8000u : 0u) | best, 0u, 0u, 0u));
+    imageStore(u_support_out, rcp, uvec4((has_solid ? 0x8000u : 0u) | best, 0u, 0u, 0u));
 }

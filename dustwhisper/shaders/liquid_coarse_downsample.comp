@@ -9,11 +9,15 @@ layout(rg32ui,  binding = 0) readonly uniform uimage2D u_cells;
 layout(rgba16f, binding = 1) uniform image2D u_liq_coarse;
 
 uniform ivec2 u_grid_size;
+uniform ivec2 u_ring_origin;
 
 void main() {
     ivec2 sz = imageSize(u_liq_coarse);
     ivec2 cp = ivec2(gl_GlobalInvocationID.xy);
     if (cp.x >= sz.x || cp.y >= sz.y) return;
+
+    ivec2 ring_c = u_ring_origin / 8;
+    ivec2 rcp = ring_coord(cp, ring_c, sz);
 
     ivec2 base = cp * 8;
     int solid_cnt = 0;
@@ -27,7 +31,7 @@ void main() {
             int x = base.x + dx;
             if (x >= u_grid_size.x) break;
             total_cnt += 1;
-            uvec2 c = imageLoad(u_cells, ivec2(x, y)).xy;
+            uvec2 c = imageLoad(u_cells, ring_coord(ivec2(x, y), u_ring_origin, u_grid_size)).xy;
             uint mid = cell_mat_id(c);
             if (mid == 0u) continue;
             uint ph = cell_phase(c);
@@ -39,12 +43,12 @@ void main() {
         }
     }
 
-    vec4 prev = imageLoad(u_liq_coarse, cp);
+    vec4 prev = imageLoad(u_liq_coarse, rcp);
     if (total_cnt == 0 || solid_cnt == total_cnt) {
-        imageStore(u_liq_coarse, cp, vec4(-1.0, 0.0, 0.0, 0.0));
+        imageStore(u_liq_coarse, rcp, vec4(-1.0, 0.0, 0.0, 0.0));
     } else {
         float open_cells = float(max(1, total_cnt - solid_cnt));
         float fill_ratio = mass_sum / (open_cells * float(LIQUID_MASS_FULL));
-        imageStore(u_liq_coarse, cp, vec4(fill_ratio, max(0.0, prev.y), prev.z, prev.w));
+        imageStore(u_liq_coarse, rcp, vec4(fill_ratio, max(0.0, prev.y), prev.z, prev.w));
     }
 }

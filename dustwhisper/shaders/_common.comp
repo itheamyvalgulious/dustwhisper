@@ -1,4 +1,4 @@
-// Shared Dustwhisper v2 bit-layout, std430 structs, and helper functions (GLSL 430)
+// Shared Dustwhisper v2 bit-layout, std430 structs, toroidal ring mapping, and helper functions (GLSL 430)
 
 const uint PHASE_STATIC_SOLID = 0u;
 const uint PHASE_POWDER       = 1u;
@@ -86,6 +86,15 @@ struct ForceSource {
     uint  pad0;
     uint  pad1;
 };
+
+// Fast toroidal logical-to-physical texel mapping (zero modulo division).
+// Assumes 0 <= p < sz and 0 <= ring_origin < sz.
+ivec2 ring_coord(ivec2 p, ivec2 ring_origin, ivec2 sz) {
+    ivec2 r = p + ring_origin;
+    if (r.x >= sz.x) r.x -= sz.x;
+    if (r.y >= sz.y) r.y -= sz.y;
+    return r;
+}
 
 uint cell_mat_id(uvec2 c)    { return c.x & 0x3FFu; }
 uint cell_phase(uvec2 c)     { return (c.x >> 10u) & 0x3u; }

@@ -1,7 +1,7 @@
 #version 430 core
 // Tile-Shifted 32x32 Shared-Memory (LDS) 8-Substep Margolus Motion & Compressible-Mass Liquid Solver
 // Strictly disjoint 32x32 tiles per pass => ZERO seam race conditions, 100% EXACT integer mass conservation!
-// 2 global passes/frame shifted by (0,0) and (16,16) => every seam moves to tile center for 8 full substeps.
+// Optimized: LDS-cached liq_coarse velocity + fast-path skip for air/static-solid tiles + toroidal ring addressing.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -33,31 +33,37 @@ layout(std430, binding = 2) buffer ParticleBuf {
 };
 
 uniform ivec2 u_grid_size;
+uniform ivec2 u_ring_origin;
 uniform ivec2 u_tile_shift; // (0,0) on pass 0, (16,16) on pass 1
 uniform uint  u_frame_id;
 uniform uint  u_pass_id;
 
 shared uvec2 s_tile[32][32];
+shared vec2  s_liq_vel[5][5];
+shared uint  s_tile_flags; // bit0: has_mobile (powder/liquid), bit1: has_liquid
 
 uvec2 load_clamped(ivec2 p) {
     if (p.x < 0 || p.y < 0 || p.x >= u_grid_size.x || p.y >= u_grid_size.y) {
         return uvec2(pack_cell_x(1023u, PHASE_STATIC_SOLID, 255u, 14u, 0u), SUPPORT_ANCHOR);
     }
-    return imageLoad(u_cells_in, p).xy;
+    return imageLoad(u_cells_in, ring_coord(p, u_ring_origin, u_grid_size)).xy;
 }
 
-void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
+void try_promote_particle(ivec2 world_pos, inout uvec2 cell, ivec2 gas_sz, ivec2 ring_g) {
     uint mid = cell_mat_id(cell);
     uint ph  = cell_phase(cell);
     if (mid == 0u || mid >= 1023u || (ph != PHASE_POWDER && ph != PHASE_LIQUID)) {
         return;
     }
-    // Keep freshly detonated fire anchored for a few frames so explosive chain-reaction propagates
+    uint fcnt = min(force_count, 64u);
+    if (fcnt == 0u && ph != PHASE_POWDER) {
+        return;
+    }
     if ((materials[mid].meta0.x & TRAIT_BURNING) != 0u && cell_aux_life(cell) > 20u) {
         return;
     }
 
-    for (uint i = 0u; i < min(force_count, 64u); ++i) {
+    for (uint i = 0u; i < fcnt; ++i) {
         ForceSource f = forces[i];
         vec2 d = vec2(world_pos) - f.pos;
         float dist2 = dot(d, d);
@@ -69,11 +75,9 @@ void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
             if (f.mode == 0u) {
                 v = dir * (f.strength * w);
             } else if (f.mode == 1u) {
-                // VORTEX: tangential swirl + inward/outward pull
                 vec2 tang = vec2(-dir.y, dir.x);
                 v = (tang * abs(f.strength) * 0.85 + dir * f.strength * 0.45) * w;
             } else {
-                // DIRECTIONAL wind cannon
                 v = vec2(f.strength * w, -abs(f.strength) * 0.15 * w);
             }
             if (dot(v, v) >= 6.0) {
@@ -94,8 +98,8 @@ void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
     }
 
     if (ph == PHASE_POWDER) {
-        ivec2 gp = clamp(world_pos / 4, ivec2(0), imageSize(u_gas_flow) - ivec2(1));
-        vec2 wind = imageLoad(u_gas_flow, gp).xy;
+        ivec2 gp = clamp(world_pos / 4, ivec2(0), gas_sz - ivec2(1));
+        vec2 wind = imageLoad(u_gas_flow, ring_coord(gp, ring_g, gas_sz)).xy;
         ivec2 pv = unpack_powder_vel(cell_core(cell));
         vec2 total_v = vec2(float(pv.x), float(pv.y)) + wind * 0.65;
         if (pv.y >= 3 || dot(wind, wind) >= 9.0) {
@@ -117,15 +121,54 @@ void try_promote_particle(ivec2 world_pos, inout uvec2 cell) {
 void main() {
     ivec2 tile_origin = ivec2(gl_WorkGroupID.xy) * 32 - u_tile_shift;
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-
-    // Cooperative load strictly disjoint 32x32 tile into LDS
-    for (int dy = lid.y; dy < 32; dy += 16) {
-        for (int dx = lid.x; dx < 32; dx += 16) {
-            s_tile[dy][dx] = load_clamped(tile_origin + ivec2(dx, dy));
-        }
+    if (lid.x == 0 && lid.y == 0) {
+        s_tile_flags = 0u;
     }
     barrier();
 
+    // Cooperative load strictly disjoint 32x32 tile into LDS + classify mobile content
+    uint local_flags = 0u;
+    for (int dy = lid.y; dy < 32; dy += 16) {
+        for (int dx = lid.x; dx < 32; dx += 16) {
+            uvec2 c = load_clamped(tile_origin + ivec2(dx, dy));
+            s_tile[dy][dx] = c;
+            uint mid = cell_mat_id(c);
+            if (mid != 0u && mid < 1023u) {
+                uint ph = cell_phase(c);
+                if (ph == PHASE_POWDER) local_flags |= 1u;
+                else if (ph == PHASE_LIQUID) local_flags |= 3u;
+            }
+        }
+    }
+    if (local_flags != 0u) {
+        atomicOr(s_tile_flags, local_flags);
+    }
+
+    // Cooperatively cache the 5x5 coarse liquid velocity block covering this 32x32 tile
+    ivec2 lc_sz = imageSize(u_liq_coarse);
+    ivec2 ring_c = u_ring_origin / 8;
+    ivec2 cp0 = clamp(tile_origin / 8, ivec2(0), lc_sz - ivec2(1));
+    if (lid.x < 5 && lid.y < 5) {
+        ivec2 cp = clamp(cp0 + lid, ivec2(0), lc_sz - ivec2(1));
+        s_liq_vel[lid.y][lid.x] = imageLoad(u_liq_coarse, ring_coord(cp, ring_c, lc_sz)).zw;
+    }
+    barrier();
+
+    // Fast path: 100% Air / Static Solid / Bio Solid tile — skip all 8 substeps & barriers!
+    uint tflags = s_tile_flags;
+    if ((tflags & 1u) == 0u) {
+        for (int dy = lid.y; dy < 32; dy += 16) {
+            for (int dx = lid.x; dx < 32; dx += 16) {
+                ivec2 wp = tile_origin + ivec2(dx, dy);
+                if (wp.x >= 0 && wp.y >= 0 && wp.x < u_grid_size.x && wp.y < u_grid_size.y) {
+                    imageStore(u_cells_out, ring_coord(wp, u_ring_origin, u_grid_size), uvec4(s_tile[dy][dx], 0u, 0u));
+                }
+            }
+        }
+        return;
+    }
+
+    bool has_liquid = (tflags & 2u) != 0u;
     const ivec2 OFFSETS[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
 
     // 8 Margolus 2x2 substeps strictly inside s_tile[0..31][0..31]
@@ -140,8 +183,12 @@ void main() {
             uvec2 c3 = s_tile[lp.y + 1][lp.x + 1];
 
             ivec2 wp = tile_origin + lp;
-            ivec2 cp = clamp(wp / 8, ivec2(0), imageSize(u_liq_coarse) - ivec2(1));
-            vec2 liq_vel = imageLoad(u_liq_coarse, cp).zw;
+            vec2 liq_vel = vec2(0.0);
+            if (has_liquid) {
+                ivec2 cp = clamp(wp / 8, ivec2(0), lc_sz - ivec2(1));
+                ivec2 rel = clamp(cp - cp0, ivec2(0), ivec2(4));
+                liq_vel = s_liq_vel[rel.y][rel.x];
+            }
             uint h = hash_u32(wp, u_frame_id, u_pass_id * 8u + step);
 
             // 1) Vertical pairs: (c0, c2) and (c1, c3)
@@ -150,11 +197,14 @@ void main() {
                 uvec2 bot = (col == 0) ? c2 : c3;
                 uint mt = cell_mat_id(top);
                 uint mb = cell_mat_id(bot);
+                if (mt == 0u && mb == 0u) continue;
                 uint pt = cell_phase(top);
                 uint pb = cell_phase(bot);
 
-                bool liq_pair = ((mt != 0u && mt < 1023u && pt == PHASE_LIQUID) && (mb == 0u || mb == mt))
-                             || ((mb != 0u && mb < 1023u && pb == PHASE_LIQUID) && (mt == 0u));
+                bool liq_pair = has_liquid && (
+                    ((mt != 0u && mt < 1023u && pt == PHASE_LIQUID) && (mb == 0u || mb == mt))
+                    || ((mb != 0u && mb < 1023u && pb == PHASE_LIQUID) && (mt == 0u))
+                );
 
                 if (liq_pair) {
                     int m_top = (mt != 0u) ? int(cell_core(top)) : 0;
@@ -190,7 +240,7 @@ void main() {
 
                     top = (nt > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(nt)) : uvec2(0u);
                     bot = (nb > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(nb)) : uvec2(0u);
-                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_LIQUID && mt != mb) {
+                } else if (has_liquid && mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_LIQUID && mt != mb) {
                     if (materials[mt].phys0.x > materials[mb].phys0.x) {
                         uvec2 tmp = top; top = bot; bot = tmp;
                     }
@@ -201,7 +251,7 @@ void main() {
                         top.y = (top.y & ~0xFFFu) | pack_powder_vel(0u, pv.x, pv.y);
                         uvec2 tmp = top; top = bot; bot = tmp;
                     }
-                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_POWDER && pb == PHASE_LIQUID) {
+                } else if (has_liquid && mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_POWDER && pb == PHASE_LIQUID) {
                     if (materials[mt].phys0.x > materials[mb].phys0.x) {
                         if (col == 0 && cell_mat_id(c1) == 0u) {
                             c1 = bot; bot = top; top = uvec2(0u);
@@ -211,7 +261,7 @@ void main() {
                             uvec2 tmp = top; top = bot; bot = tmp;
                         }
                     }
-                } else if (mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_POWDER) {
+                } else if (has_liquid && mt != 0u && mb != 0u && mt < 1023u && mb < 1023u && pt == PHASE_LIQUID && pb == PHASE_POWDER) {
                     if (materials[mb].phys0.x < materials[mt].phys0.x) {
                         uvec2 tmp = top; top = bot; bot = tmp;
                     }
@@ -220,46 +270,46 @@ void main() {
                 if (col == 0) { c0 = top; c2 = bot; } else { c1 = top; c3 = bot; }
             }
 
-            // 2) Horizontal liquid flow on (c0, c1) and (c2, c3)
-            for (int row = 0; row < 2; ++row) {
-                uvec2 L = (row == 0) ? c0 : c2;
-                uvec2 R = (row == 0) ? c1 : c3;
-                uint ml = cell_mat_id(L);
-                uint mr = cell_mat_id(R);
-                uint pl = cell_phase(L);
-                uint pr = cell_phase(R);
+            // 2) Horizontal liquid flow & diagonal multi-liquid flattening (only if tile has liquid)
+            if (has_liquid) {
+                for (int row = 0; row < 2; ++row) {
+                    uvec2 L = (row == 0) ? c0 : c2;
+                    uvec2 R = (row == 0) ? c1 : c3;
+                    uint ml = cell_mat_id(L);
+                    uint mr = cell_mat_id(R);
+                    if (ml == 0u && mr == 0u) continue;
+                    uint pl = cell_phase(L);
+                    uint pr = cell_phase(R);
 
-                bool liq_h = ((ml != 0u && ml < 1023u && pl == PHASE_LIQUID) && (mr == 0u || mr == ml))
-                          || ((mr != 0u && mr < 1023u && pr == PHASE_LIQUID) && (ml == 0u));
-                if (liq_h) {
-                    uint liq_id = (ml != 0u) ? ml : mr;
-                    int visc = int(materials[liq_id].meta0.z);
-                    int m_l = (ml != 0u) ? int(cell_core(L)) : 0;
-                    int m_r = (mr != 0u) ? int(cell_core(R)) : 0;
-                    uvec2 tmpl = (ml != 0u) ? L : R;
+                    bool liq_h = ((ml != 0u && ml < 1023u && pl == PHASE_LIQUID) && (mr == 0u || mr == ml))
+                              || ((mr != 0u && mr < 1023u && pr == PHASE_LIQUID) && (ml == 0u));
+                    if (liq_h) {
+                        uint liq_id = (ml != 0u) ? ml : mr;
+                        int visc = int(materials[liq_id].meta0.z);
+                        int m_l = (ml != 0u) ? int(cell_core(L)) : 0;
+                        int m_r = (mr != 0u) ? int(cell_core(R)) : 0;
+                        uvec2 tmpl = (ml != 0u) ? L : R;
 
-                    int adv = clamp(int(round(liq_vel.x * 1024.0)), -1536, 1536);
-                    int diff = (m_l - m_r) + adv;
-                    if ((m_r == 0 && m_l < LIQUID_MIN_SPREAD) || (m_l == 0 && m_r < LIQUID_MIN_SPREAD)) {
-                        if ((h & 1u) == 0u && m_r == 0) { m_r = m_l; m_l = 0; }
-                        else if ((h & 1u) == 1u && m_l == 0) { m_l = m_r; m_r = 0; }
-                    } else if (abs(diff) >= 2) {
-                        int flow = (diff * visc) / 512;
-                        if (flow == 0) flow = (diff > 0) ? 1 : -1;
-                        flow = clamp(flow, -m_r, m_l);
-                        m_l -= flow;
-                        m_r += flow;
+                        int adv = clamp(int(round(liq_vel.x * 1024.0)), -1536, 1536);
+                        int diff = (m_l - m_r) + adv;
+                        if ((m_r == 0 && m_l < LIQUID_MIN_SPREAD) || (m_l == 0 && m_r < LIQUID_MIN_SPREAD)) {
+                            if ((h & 1u) == 0u && m_r == 0) { m_r = m_l; m_l = 0; }
+                            else if ((h & 1u) == 1u && m_l == 0) { m_l = m_r; m_r = 0; }
+                        } else if (abs(diff) >= 2) {
+                            int flow = (diff * visc) / 512;
+                            if (flow == 0) flow = (diff > 0) ? 1 : -1;
+                            flow = clamp(flow, -m_r, m_l);
+                            m_l -= flow;
+                            m_r += flow;
+                        }
+
+                        L = (m_l > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_l)) : uvec2(0u);
+                        R = (m_r > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_r)) : uvec2(0u);
                     }
 
-                    L = (m_l > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_l)) : uvec2(0u);
-                    R = (m_r > 0) ? uvec2(tmpl.x, (tmpl.y & ~0xFFFu) | uint(m_r)) : uvec2(0u);
+                    if (row == 0) { c0 = L; c1 = R; } else { c2 = L; c3 = R; }
                 }
 
-                if (row == 0) { c0 = L; c1 = R; } else { c2 = L; c3 = R; }
-            }
-
-            // 2b) Diagonal multi-liquid density flattening (oil/water interface levels faster)
-            {
                 uint m0 = cell_mat_id(c0), m3 = cell_mat_id(c3);
                 if (m0 != 0u && m3 != 0u && m0 < 1023u && m3 < 1023u && m0 != m3 && cell_phase(c0) == PHASE_LIQUID && cell_phase(c3) == PHASE_LIQUID) {
                     if (materials[m0].phys0.x > materials[m3].phys0.x) { uvec2 tmp = c0; c0 = c3; c3 = tmp; }
@@ -300,15 +350,17 @@ void main() {
     }
 
     // Write strictly disjoint 32x32 tile back to global grid
+    ivec2 gas_sz = imageSize(u_gas_flow);
+    ivec2 ring_g = u_ring_origin / 4;
     for (int dy = lid.y; dy < 32; dy += 16) {
         for (int dx = lid.x; dx < 32; dx += 16) {
             ivec2 wp = tile_origin + ivec2(dx, dy);
             if (wp.x >= 0 && wp.y >= 0 && wp.x < u_grid_size.x && wp.y < u_grid_size.y) {
                 uvec2 cell = s_tile[dy][dx];
                 if (u_pass_id == 1u) {
-                    try_promote_particle(wp, cell);
+                    try_promote_particle(wp, cell, gas_sz, ring_g);
                 }
-                imageStore(u_cells_out, wp, uvec4(cell, 0u, 0u));
+                imageStore(u_cells_out, ring_coord(wp, u_ring_origin, u_grid_size), uvec4(cell, 0u, 0u));
             }
         }
     }

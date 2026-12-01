@@ -1,6 +1,5 @@
 #version 430 core
-// Direct Composite Fragment Shader: samples cell_state (with smooth liquid fill height), gas_conc, light_dose.
-// Eliminates v1's extra full-resolution display conversion compute passes.
+// Direct Composite Fragment Shader: smooth floating-point camera viewport over toroidal simulation window.
 
 in vec2 v_uv;
 out vec4 frag_color;
@@ -12,15 +11,21 @@ uniform sampler2D  u_gas_c0;
 uniform sampler2D  u_gas_c1;
 uniform sampler2D  u_light_dose;
 uniform ivec2      u_grid_size;
+uniform ivec2      u_ring_origin;
+uniform vec2       u_cam_origin; // camera top-left in logical simulation coordinates
+uniform vec2       u_cam_size;   // camera viewport span in cells
 
 layout(std430, binding = 0) readonly buffer MaterialTableBuf {
     MaterialEntry materials[1024];
 };
 
 void main() {
-    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
-    ivec2 gp = clamp(ivec2(uv * vec2(u_grid_size)), ivec2(0), u_grid_size - ivec2(1));
-    uvec2 cell = texelFetch(u_cells, gp, 0).xy;
+    vec2 screen_uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec2 sim_pos = clamp(u_cam_origin + screen_uv * u_cam_size, vec2(0.0), vec2(u_grid_size) - vec2(0.001));
+    ivec2 gp = clamp(ivec2(sim_pos), ivec2(0), u_grid_size - ivec2(1));
+    ivec2 rgp = ring_coord(gp, u_ring_origin, u_grid_size);
+
+    uvec2 cell = texelFetch(u_cells, rgp, 0).xy;
     uint mid = cell_mat_id(cell);
 
     vec3 bg = vec3(0.06, 0.07, 0.10);
@@ -37,8 +42,10 @@ void main() {
         }
     }
 
-    // Composite 4-channel typed light with soft Reinhard tone mapping (prevents whiteout blow-out)
-    vec4 ld = texture(u_light_dose, uv);
+    // Toroidal wrapped UV for bilinearly filtered light & gas textures (GL_REPEAT enabled)
+    vec2 ring_uv = fract((sim_pos + vec2(u_ring_origin)) / vec2(u_grid_size));
+
+    vec4 ld = texture(u_light_dose, ring_uv);
     vec3 light_raw = vec3(1.0, 0.95, 0.85) * ld.r
                    + vec3(1.0, 0.92, 0.50) * ld.g
                    + vec3(0.92, 0.25, 0.88) * ld.b
@@ -46,9 +53,8 @@ void main() {
     vec3 light_tm = light_raw / (vec3(1.0) + light_raw * 0.85);
     col = col * (0.45 + 0.85 * light_tm) + light_tm * 0.16;
 
-    // Composite translucent gases
-    vec4 g0 = texture(u_gas_c0, uv);
-    vec4 g1 = texture(u_gas_c1, uv);
+    vec4 g0 = texture(u_gas_c0, ring_uv);
+    vec4 g1 = texture(u_gas_c1, ring_uv);
     vec3 gas_col = vec3(0.65, 0.80, 0.95) * g0.y
                  + vec3(0.45, 0.92, 0.20) * g0.z
                  + vec3(0.32, 0.24, 0.14) * g0.w

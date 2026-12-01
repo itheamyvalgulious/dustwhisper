@@ -1,5 +1,6 @@
 #version 430 core
-// ActiveParticles Ballistic Integration, DDA Collision & Atomic Grid Re-Deposit
+// ActiveParticles Ballistic Integration, DDA Collision, Open-World Rebasing & Frame-Stamped Atomic Re-Deposit
+// Uses u_frame_id stamp in deposit_lock so zero per-frame buffer clear (8.3 MB/frame at 1080p) is needed!
 
 layout(local_size_x = 128) in;
 
@@ -33,6 +34,9 @@ layout(std430, binding = 3) buffer DepositLockBuf {
 };
 
 uniform ivec2 u_grid_size;
+uniform ivec2 u_ring_origin;
+uniform vec2  u_shift_delta; // non-zero on chunk-shift frames to rebase particle positions
+uniform uint  u_frame_id;    // >= 1; frame-stamped lock token (eliminates per-frame clear)
 uniform float u_dt;
 
 void main() {
@@ -43,6 +47,12 @@ void main() {
     if (p.ttl == 0u) return;
     p.ttl -= 1u;
 
+    // Rebase particle into shifted simulation window coordinates
+    p.pos -= u_shift_delta;
+    if (p.pos.x < 0.0 || p.pos.y < 0.0 || p.pos.x >= float(u_grid_size.x) || p.pos.y >= float(u_grid_size.y)) {
+        return; // Left active simulation horizon
+    }
+
     uint mid = cell_mat_id(p.cell_payload);
     if (mid == 0u || mid >= 1023u) return;
     MaterialEntry mat = materials[mid];
@@ -50,8 +60,9 @@ void main() {
     if ((mat.meta0.x & TRAIT_NO_GRAVITY) == 0u) {
         p.vel.y = min(24.0, p.vel.y + 1.2 * u_dt);
     }
-    ivec2 gp = clamp(ivec2(p.pos) / 4, ivec2(0), imageSize(u_gas_flow) - ivec2(1));
-    p.vel += imageLoad(u_gas_flow, gp).xy * 0.15;
+    ivec2 gas_sz = imageSize(u_gas_flow);
+    ivec2 gp = clamp(ivec2(p.pos) / 4, ivec2(0), gas_sz - ivec2(1));
+    p.vel += imageLoad(u_gas_flow, ring_coord(gp, u_ring_origin / 4, gas_sz)).xy * 0.15;
 
     int steps = max(1, int(ceil(max(abs(p.vel.x), abs(p.vel.y)))));
     vec2 step_d = p.vel / float(steps);
@@ -65,7 +76,7 @@ void main() {
             hit = true;
             break;
         }
-        uvec2 target = imageLoad(u_cells, np).xy;
+        uvec2 target = imageLoad(u_cells, ring_coord(np, u_ring_origin, u_grid_size)).xy;
         if (cell_mat_id(target) != 0u) {
             hit = true;
             break;
@@ -83,20 +94,21 @@ void main() {
             );
             for (int k = 0; k < 9; ++k) {
                 ivec2 cand = clamp(last_empty + SPIRAL[k], ivec2(0), u_grid_size - ivec2(1));
-                uvec2 existing = imageLoad(u_cells, cand).xy;
+                ivec2 rcand = ring_coord(cand, u_ring_origin, u_grid_size);
+                uvec2 existing = imageLoad(u_cells, rcand).xy;
                 if (cell_mat_id(existing) != 0u) continue;
-                uint lock_idx = uint(cand.y * u_grid_size.x + cand.x);
-                if (atomicCompSwap(deposit_lock[lock_idx], 0u, 1u) == 0u) {
+                uint lock_idx = uint(rcand.y * u_grid_size.x + rcand.x);
+                if (atomicExchange(deposit_lock[lock_idx], u_frame_id) != u_frame_id) {
                     uvec2 payload = p.cell_payload;
                     payload.x |= (FLAG_JUST_DEPOSITED << 28u);
                     if (cell_phase(payload) == PHASE_POWDER) {
                         payload.y = (payload.y & ~0xFFFu) | pack_powder_vel(0u, 0, 0);
                     }
-                    imageStore(u_cells, cand, uvec4(payload, 0u, 0u));
-                    return; // Re-deposited cleanly without contention loss
+                    imageStore(u_cells, rcand, uvec4(payload, 0u, 0u));
+                    return;
                 }
             }
-            if (p.ttl == 0u) p.ttl = 4u; // retry next frame instead of vanishing!
+            if (p.ttl == 0u) p.ttl = 4u;
         }
     }
 
