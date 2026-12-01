@@ -271,10 +271,10 @@ To preserve full creative freedom for non-realtime LLM spell/material crafting w
 
 ## 6. Verified Implementation Notes (Mesa `llvmpipe` OpenGL 4.5 + Visual Verification)
 
-All shaders in `v2_core/shaders/` have been validated with Khronos `glslangValidator` and executed end-to-end on OpenGL 4.5 (`tests/test_v2_core.py` + `tests/test_v2_gpu_llvmpipe.py`, 25/25 passing):
+All shaders in `dustwhisper/shaders/` have been validated with Khronos `glslangValidator` and executed end-to-end on OpenGL 4.5 (`tests/test_core.py` + `tests/test_gpu_llvmpipe.py`, 25/25 passing):
 
 * **Exact Mass Conservation (`diff == 0`)**: Switching `motion_lds.comp` from a 2px-halo `36×36` LDS tile to strictly disjoint `32×32` tiles with `(0,0) ↔ (16,16)` half-tile shift eliminated all cross-seam flux divergence.
 * **Wall-Sealed RK2 Gas/Wind Advection**: `gas_env_step.comp` runs 2 CFL-safe RK2 midpoint substeps per frame and blocks diffusion/wind at `solid_cnt >= 8` walls, eliminating both cross-wall gas leaks and fast-wind vertical banding.
 * **4-Iteration LDS Fine Support**: `reactions_lds.comp` runs 4 fine support relaxation iterations inside LDS (0 extra global passes) so tall `BIO_SOLID` trees (~42 cells) stay standing on `soil_powder` while severed canopies detach within ~10 frames.
 * **3×3 Spiral Atomic Particle Deposit**: `particles_step.comp` scans a 3×3 spiral around `last_empty` on impact so wind-blown sand and explosive debris pile cleanly against walls without contention loss.
-* **Interactive GPU Demo**: Run `uv run python -m v2_core.demo --width 960 --height 540 --scale 2 --preset 1` (`1–0` brushes, scroll wheel radius, `F1/F2/F3` presets, `Space` radial blast).
+* **Interactive GPU Demo**: Run `uv run dustwhisper --width 960 --height 540 --scale 2 --preset 1` (or `python -m dustwhisper`)` (`1–0` brushes, scroll wheel radius, `F1/F2/F3` presets, `Space` radial blast).
